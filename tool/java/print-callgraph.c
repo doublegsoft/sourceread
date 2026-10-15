@@ -437,7 +437,9 @@ int main(void)
   const char* project_dir = "/Users/christian/export/local/works/koron.com/abpms/03.Development/abpms-java";
   
   /* 指定你要分析的 Controller 方法: "类名#方法名" */
-  const char* controller_method = "ScenarioBillController#generate";
+  const char* controller_method = "BillMainBatchServiceImpl#executeGenBill";
+  // "BillExtrApiExtractBillPkgServiceImpl#extractBill";
+  // "ScenarioBillController#generate";
 
   sr_generate_controller_callgraph_dot(project_dir, controller_method);
   return 0;

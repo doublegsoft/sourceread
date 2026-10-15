@@ -95,24 +95,36 @@ typedef void (*sr_doc_visitor_fn)(uint32_t doc_id,
                                   void* userdata);
 
 /*!
+** 自定义键名提取回调函数指针定义。
+** @param node        当前匹配到的目标 AST 节点（可在函数内部通过 ts_node_parent(node) 向上逆推）
+** @param source_code 完整源码文本
+** @return char*      动态分配的索引标识字符串（由调用方 free 释放），若返回 NULL 则跳过建立该项索引
+*/
+typedef char* (*sr_extract_key_fn)(TSNode node, const char* source_code);
+
+/*!
 ** 全量扫描目标工程源码并构建三元组符号索引及源码片段数据文件。
 **
 ** 整体执行流程：
 ** 1. 创建并以二进制写入模式打开 .dat 目标数据文件，用于流式落盘抽取的源码片段；
 ** 2. 初始化三元组内存构建器容器 (sr_builder_t) 及上下文控制块；
 ** 3. 递归遍历指定工程目录 (sr_walk_dir)，匹配目标文件后缀，调用 Tree-sitter 
-**    解析 AST 语法树并提取目标节点（如函数定义）；
-** 4. 将提取的节点源码格式化后追加存入 .dat 文件，同时将符号元数据与生成的 Trigrams 
+**    解析 AST 语法树并匹配目标语法节点；
+** 4. 调用 extract_fn 提取目标节点的索引键名（支持在回调中自由向上逆推父节点或祖先节点
+**    以提取命名空间、外层类或上下文信息）；
+** 5. 将格式化后的节点源码追加写入 .dat 数据文件，并将提取的键名与生成的 Trigrams 
 **    登记至构建器内存哈希表中；
-** 5. 调用 sr_save_file 将内存索引全量序列化输出至 .srix 持久化文件；
-** 6. 刷新并安全关闭文件句柄，释放构建器全部动态堆内存资源。
+** 6. 调用 sr_save_file 将内存索引全量序列化输出至 .srix 持久化文件；
+** 7. 刷新并安全关闭文件句柄，释放构建器全部动态堆内存资源。
 **
 ** @param parser      已配置并初始化目标编程语言的 Tree-sitter 解析器实例句柄。
 ** @param index_path  持久化输出的目标 .srix 二进制索引文件路径。
 ** @param data_path   持久化输出的目标 .dat 源码切片数据文件路径。
 ** @param proj_path   待扫描的目标源码项目工程根目录路径。
 ** @param file_exts   需要过滤采集的文件后缀名规则字符串（如 ".c;.h"）。
-** @param node_type   需要在 AST 语法树中匹配并提取的目标语法节点类型（如 "function_definition"）。
+** @param node_type   需要在 AST 语法树中匹配的目标语法节点类型（如 "function_definition"）。
+** @param extract_fn  自定义的索引键名提取回调函数（若传入 NULL 则兜底使用默认函数名提取策略）。
+**                    回调内部可通过 ts_node_parent 向上逆推父节点以生成复合索引键。
 **
 ** @return int        执行状态码：成功返回 0；若目标数据文件创建/打开失败返回 1。
 */
@@ -122,7 +134,8 @@ sr_build_index(TSParser* parser,
                const char* data_path, 
                const char* proj_path,
                const char* file_exts,
-               const char* node_type);
+               const char* node_type,
+               sr_extract_key_fn extract_fn);
 
                /*!
 ** 根据关键字在基于 Trigram 的 SRIX 二进制索引中检索函数，并从源码数据文件中抽取其完整代码片段。

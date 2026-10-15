@@ -137,22 +137,32 @@ target_link_libraries(sourceread4c PRIVATE
   ${TREE_SITTER_C_LIBRARIES}
 )
 
-add_executable(sourceread-fun tool/sourceread-fun.c)
+add_executable(sourceread-search tool/sourceread-search.c)
 
-target_link_libraries(sourceread-fun PRIVATE
+target_link_libraries(sourceread-search PRIVATE
   sourceread
   ${ARGPARSE_LIBRARIES}
   ${TREE_SITTER_LIBRARIES}
   ${TREE_SITTER_C_LIBRARIES}
 )
 
-add_executable(sourceread-standalone tool/sourceread-standalone.c)
+add_executable(sourceread-nodepfun tool/sourceread-nodepfun.c)
 
-target_link_libraries(sourceread-standalone PRIVATE
+target_link_libraries(sourceread-nodepfun PRIVATE
   sourceread
   ${ARGPARSE_LIBRARIES}
   ${TREE_SITTER_LIBRARIES}
   ${TREE_SITTER_C_LIBRARIES}
+)
+
+add_executable(sourceread-callgraph tool/sourceread-callgraph.c)
+
+target_link_libraries(sourceread-callgraph PRIVATE
+  sourceread
+  ${ARGPARSE_LIBRARIES}
+  ${TREE_SITTER_LIBRARIES}
+  ${TREE_SITTER_C_LIBRARIES}
+  ${TREE_SITTER_JAVA_LIBRARIES}
 )
 
 add_executable(print-methods tool/java/print-methods.c)
@@ -164,9 +174,99 @@ target_link_libraries(print-methods PRIVATE
   ${TREE_SITTER_JAVA_LIBRARIES}
 )
 
-add_executable(print-stacks tool/java/print-stacks.c)
+add_executable(print-callgraph tool/java/print-callgraph.c)
 
-target_link_libraries(print-stacks PRIVATE
+target_link_libraries(print-callgraph PRIVATE
+  sourceread
+  ${ARGPARSE_LIBRARIES}
+  ${TREE_SITTER_LIBRARIES}
+  ${TREE_SITTER_JAVA_LIBRARIES}
+)
+
+add_executable(print-flow tool/java/print-flow.c)
+
+target_link_libraries(print-flow PRIVATE
+  sourceread
+  ${ARGPARSE_LIBRARIES}
+  ${TREE_SITTER_LIBRARIES}
+  ${TREE_SITTER_JAVA_LIBRARIES}
+)
+
+add_executable(print-dataflow tool/java/print-dataflow.c)
+
+target_link_libraries(print-dataflow PRIVATE
+  sourceread
+  ${ARGPARSE_LIBRARIES}
+  ${TREE_SITTER_LIBRARIES}
+  ${TREE_SITTER_JAVA_LIBRARIES}
+)
+
+add_executable(print-keycall tool/java/print-keycall.c)
+
+target_link_libraries(print-keycall PRIVATE
+  sourceread
+  ${ARGPARSE_LIBRARIES}
+  ${TREE_SITTER_LIBRARIES}
+  ${TREE_SITTER_JAVA_LIBRARIES}
+)
+
+add_executable(print-controllers tool/java/print-controllers.c)
+
+target_link_libraries(print-controllers PRIVATE
+  sourceread
+  ${ARGPARSE_LIBRARIES}
+  ${TREE_SITTER_LIBRARIES}
+  ${TREE_SITTER_JAVA_LIBRARIES}
+)
+
+add_executable(print-all-callstacks tool/java/print-all-callstacks.c)
+
+target_link_libraries(print-all-callstacks PRIVATE
+  sourceread
+  ${ARGPARSE_LIBRARIES}
+  ${TREE_SITTER_LIBRARIES}
+  ${TREE_SITTER_JAVA_LIBRARIES}
+)
+
+add_executable(print-nodepfuns tool/java/print-nodepfuns.c)
+
+target_link_libraries(print-nodepfuns PRIVATE
+  sourceread
+  ${ARGPARSE_LIBRARIES}
+  ${TREE_SITTER_LIBRARIES}
+  ${TREE_SITTER_JAVA_LIBRARIES}
+)
+
+add_executable(print-beans tool/java/print-beans.c)
+
+target_link_libraries(print-beans PRIVATE
+  sourceread
+  ${ARGPARSE_LIBRARIES}
+  ${TREE_SITTER_LIBRARIES}
+  ${TREE_SITTER_JAVA_LIBRARIES}
+)
+
+add_executable(print-level1funs tool/java/print-level1funs.c)
+
+target_link_libraries(print-level1funs PRIVATE
+  sourceread
+  ${ARGPARSE_LIBRARIES}
+  ${TREE_SITTER_LIBRARIES}
+  ${TREE_SITTER_JAVA_LIBRARIES}
+)
+
+add_executable(print-mappers tool/java/print-mappers.c)
+
+target_link_libraries(print-mappers PRIVATE
+  sourceread
+  ${ARGPARSE_LIBRARIES}
+  ${TREE_SITTER_LIBRARIES}
+  ${TREE_SITTER_JAVA_LIBRARIES}
+)
+
+add_executable(print-services tool/java/print-services.c)
+
+target_link_libraries(print-services PRIVATE
   sourceread
   ${ARGPARSE_LIBRARIES}
   ${TREE_SITTER_LIBRARIES}

@@ -67,8 +67,9 @@ typedef struct {
 ** 语法树遍历与数据落盘上下文结构体。
 */
 typedef struct {
-  sr_builder_t* builder;  /* 索引构建器指针 */
-  FILE* data_fp;          /* 存放抽取源码片段的 .dat 数据文件指针 */
+  sr_builder_t* builder;        /* 索引构建器指针 */
+  FILE* data_fp;                /* 存放抽取源码片段的 .dat 数据文件指针 */
+  sr_extract_key_fn extract_fn; /* 用户自定义的键名提取回调 */
 } sr_indexer_ctx_t;
 
 /*!
@@ -103,7 +104,7 @@ sr_add_posts(sr_mem_post_t* p, uint32_t doc_id)
 /*                        builder lifecycle & indexing                        */
 /* ========================================================================== */
 
-sr_builder_t*
+static sr_builder_t*
 sr_builder_new(void)
 {
   sr_builder_t* b = (sr_builder_t*)calloc(1, sizeof(sr_builder_t));
@@ -138,7 +139,7 @@ sr_builder_add_ngram(sr_builder_t* b, const char key[3], uint32_t doc_id)
   b->unique_trigrams++;
 }
 
-void
+static void
 sr_builder_add_doc(
   sr_builder_t* b, 
   const char* name, 
@@ -546,15 +547,6 @@ sr_match_source(const char* index_path,
         code_buf[code_len] = '\0';
 
         match_count++;
-        printf("\n[*] EXACT MATCH [%u]: %s (Doc ID: %u)\n", match_count, name_buf, rec.doc_id);
-        printf("    Offset: [%llu ~ %llu] (%zu bytes)\n", 
-               (unsigned long long)dhdr.start_byte, 
-               (unsigned long long)dhdr.end_byte, 
-               code_len);
-        printf("---------------------- SOURCE CODE --------------------\n");
-        printf("%s\n", code_buf);
-        printf("-------------------------------------------------------\n");
-
         if (!first_matched_code) first_matched_code = code_buf;
         else free(code_buf);
       }
@@ -573,7 +565,10 @@ sr_match_source(const char* index_path,
 }
 
 /*!
-** 混合检索：完全匹配优先 (Priority 1) + 三元组模糊/子串匹配 (Priority 2)。
+** 混合检索：【精确匹配优先】。
+** 1. 优先执行符号表 O(log N) 完全匹配检索；
+** 2. 若完全匹配命中，直接返回源码，不再执行耗时的 Trigram 倒排求交；
+** 3. 仅当完全匹配未找到时，才降级执行三元组模糊/子串匹配。
 */
 int
 sr_search_source(const char* index_path, 
@@ -586,39 +581,34 @@ sr_search_source(const char* index_path,
   }
   *source = NULL;
 
-  printf("\n=======================================================\n");
-  printf("  Search Results for: '%s'\n", pattern);
-  printf("=======================================================\n");
-
   /* ========================================================
-  ** 【优先级 1】执行完全匹配检索 (调用 sr_match_source)
+  ** 【优先级 1】完全匹配优先 (精确命中直接返回，极致性能)
   ** ======================================================== */
   char* exact_code = NULL;
   int exact_rc = sr_match_source(index_path, data_path, pattern, &exact_code);
-  bool has_exact = (exact_rc == SR_SUCCESS);
-
-  if (has_exact) {
-    *source = exact_code; /* 优先保留完全匹配的源码 */
+  if (exact_rc == SR_SUCCESS && exact_code != NULL) {
+    *source = exact_code;
+    return SR_SUCCESS; /* ★ 精确命中，立即返回，不进行倒排求交 ★ */
   }
 
   /* ========================================================
-  ** 【优先级 2】模糊/子串匹配检索 (Trigram 倒排求交)
+  ** 【优先级 2】未完全匹配时，降级执行 Trigram 倒排求交模糊检索
   ** ======================================================== */
   size_t plen = strlen(pattern);
   if (plen < 3) {
-    /* 若 pattern 小于 3 字符，Trigram 无法工作，直接依据完全匹配结果返回 */
-    return has_exact ? SR_SUCCESS : SR_ERR_SEARCH_QUERY_TOO_SHORT;
+    /* 若 pattern 小于 3 字符，Trigram 无法工作，直接返回未找到 */
+    return SR_ERR_SEARCH_QUERY_TOO_SHORT;
   }
 
   FILE* idx_fp = fopen(index_path, "rb");
   if (!idx_fp) {
-    return has_exact ? SR_SUCCESS : SR_ERR_FILE_HANDLER_OPEN;
+    return SR_ERR_FILE_HANDLER_OPEN;
   }
 
   sr_srix_hdr_t hdr;
   if (fread(&hdr, sizeof(hdr), 1, idx_fp) != 1 || hdr.magic != SRIX_MAGIC) {
     fclose(idx_fp);
-    return has_exact ? SR_SUCCESS : SR_ERR_INDEX_HDR_MAGIC_MISMATCH;
+    return SR_ERR_INDEX_HDR_MAGIC_MISMATCH;
   }
 
   uint32_t* candidate_docs = NULL;
@@ -662,18 +652,17 @@ sr_search_source(const char* index_path,
   if (!trigram_ok || candidate_count == 0) {
     free(candidate_docs);
     fclose(idx_fp);
-    return has_exact ? SR_SUCCESS : SR_ERR_SEARCH_MATCH_NOT_FOUND;
+    return SR_ERR_SEARCH_MATCH_NOT_FOUND;
   }
 
   FILE* data_fp = fopen(data_path, "rb");
   if (!data_fp) {
     free(candidate_docs);
     fclose(idx_fp);
-    return has_exact ? SR_SUCCESS : SR_ERR_FILE_HANDLER_OPEN;
+    return SR_ERR_FILE_HANDLER_OPEN;
   }
 
-  uint32_t partial_match_count = 0;
-  bool partial_header_printed = false;
+  char* first_partial_code = NULL;
 
   for (uint32_t i = 0; i < candidate_count; i++) {
     uint32_t doc_id = candidate_docs[i];
@@ -691,11 +680,6 @@ sr_search_source(const char* index_path,
     if (fread(name_buf, sizeof(char), dhdr.name_len, idx_fp) != dhdr.name_len) continue;
     name_buf[dhdr.name_len] = '\0';
 
-    /* 去重：如果完全相等，已在优先级 1 中展示过，跳过 */
-    if (strcmp(name_buf, pattern) == 0) {
-      continue;
-    }
-
     /* 子串匹配 */
     if (strstr(name_buf, pattern) != NULL) {
       if (dhdr.end_byte < dhdr.start_byte) continue;
@@ -708,23 +692,9 @@ sr_search_source(const char* index_path,
         size_t read_bytes = fread(code_buf, 1, snippet_len, data_fp);
         code_buf[read_bytes] = '\0';
 
-        if (!partial_header_printed) {
-          printf("\n>>> [PRIORITY 2: PARTIAL MATCHES] <<<\n");
-          partial_header_printed = true;
-        }
-
-        partial_match_count++;
-        printf("\n[-] PARTIAL MATCH [%u]: %s (Doc ID: %u)\n", partial_match_count, name_buf, doc_id);
-        printf("    Offset Range: [%llu ~ %llu] (%zu bytes)\n", 
-               (unsigned long long)dhdr.start_byte, 
-               (unsigned long long)dhdr.end_byte, 
-               snippet_len);
-        printf("---------------------- SOURCE CODE --------------------\n");
-        printf("%s\n", code_buf);
-        printf("-------------------------------------------------------\n");
-
-        if (!*source) {
-          *source = code_buf;
+        if (!first_partial_code) {
+          first_partial_code = code_buf;
+          break; /* 找到了首个子串匹配，直接收敛返回 */
         } else {
           free(code_buf);
         }
@@ -738,75 +708,17 @@ sr_search_source(const char* index_path,
   fclose(idx_fp);
   fclose(data_fp);
 
-  if (!has_exact && partial_match_count == 0) {
+  if (!first_partial_code) {
     return SR_ERR_SEARCH_MATCH_NOT_FOUND;
   }
 
+  *source = first_partial_code;
   return SR_SUCCESS;
 }
 
 /* ========================================================================== */
 /*                        Tree-sitter parser & build API                      */
 /* ========================================================================== */
-
-static char*
-sr_fun_name(TSNode node, const char* source_code)
-{
-  if (ts_node_is_null(node) || !source_code) return NULL;
-
-  if (strcmp(ts_node_type(node), "function_definition") != 0)
-  {
-    return NULL;
-  }
-
-  TSNode decl = ts_node_child_by_field_name(node, "declarator", 10);
-
-  while (!ts_node_is_null(decl))
-  {
-    const char* type = ts_node_type(decl);
-
-    if (strcmp(type, "identifier") == 0)
-    {
-      uint32_t start = ts_node_start_byte(decl);
-      uint32_t end = ts_node_end_byte(decl);
-      uint32_t len = end - start;
-
-      char* name = (char*)malloc(len + 1);
-      if (!name) return NULL;
-
-      memcpy(name, source_code + start, len);
-      name[len] = '\0';
-      return name;
-    }
-
-    TSNode inner = ts_node_child_by_field_name(decl, "declarator", 10);
-    if (!ts_node_is_null(inner))
-    {
-      decl = inner;
-    }
-    else
-    {
-      uint32_t count = ts_node_child_count(decl);
-      bool advanced = false;
-      for (uint32_t i = 0; i < count; i++)
-      {
-        TSNode child = ts_node_child(decl, i);
-        const char* child_type = ts_node_type(child);
-        if (strcmp(child_type, "identifier") == 0 ||
-            strcmp(child_type, "function_declarator") == 0 ||
-            strcmp(child_type, "pointer_declarator") == 0)
-        {
-          decl = child;
-          advanced = true;
-          break;
-        }
-      }
-      if (!advanced) break;
-    }
-  }
-
-  return NULL;
-}
 
 static void
 sr_visit_node(sr_indexer_ctx_t* ctx, 
@@ -822,25 +734,38 @@ sr_visit_node(sr_indexer_ctx_t* ctx,
 
   if (strcmp(type, node_type) == 0)
   {
-    char* raw = sr_node_text(node, source_code);
-    if (!raw) return;
-
-    uint64_t data_start = (uint64_t)ftell(ctx->data_fp);
-    
-    char* fmt_src = sr_format_code(raw, 2);
-    free(raw);
-
-    size_t fmt_len = strlen(fmt_src);
-    fwrite(fmt_src, sizeof(char), fmt_len, ctx->data_fp);
-    fputc('\n', ctx->data_fp);
-    uint64_t data_end = (uint64_t)ftell(ctx->data_fp);
-    char* fn = sr_fun_name(node, source_code);
-    if (fn)
+    /* 
+    ** ★ 关键修复 ★
+    ** 1. 先调用提取函数进行语法与语义规则校验。
+    ** 2. 若返回 NULL（如 XxlJobTrigger 被判定为非 Bean），直接跳过，绝不落盘！
+    */
+    char* key_name = NULL;
+    if (ctx->extract_fn)
     {
-      sr_builder_add_doc(ctx->builder, fn, data_start, data_end);
-      free(fn);
+      key_name = ctx->extract_fn(node, source_code);
     }
-    free(fmt_src);
+
+    if (key_name)
+    {
+      char* raw = sr_node_text(node, source_code);
+      if (raw)
+      {
+        uint64_t data_start = (uint64_t)ftell(ctx->data_fp);
+
+        char* fmt_src = sr_format_code(raw, 2);
+        free(raw);
+
+        size_t fmt_len = strlen(fmt_src);
+        fwrite(fmt_src, sizeof(char), fmt_len, ctx->data_fp);
+        fputc('\n', ctx->data_fp);
+        uint64_t data_end = (uint64_t)ftell(ctx->data_fp);
+
+        /* 登记到三元组索引 */
+        sr_builder_add_doc(ctx->builder, key_name, data_start, data_end);
+        free(fmt_src);
+      }
+      free(key_name);
+    }
   }
   else 
   {
@@ -871,14 +796,16 @@ sr_build_index(TSParser* parser,
                const char* data_path, 
                const char* proj_path,
                const char* file_exts,
-               const char* node_type)
+               const char* node_type,
+               sr_extract_key_fn extract_fn)
 {
   FILE* data_fp = fopen(data_path, "wb");
   if (!data_fp) return 1;
   sr_builder_t* builder = sr_builder_new();
   sr_indexer_ctx_t ctx = {
     .builder = builder,
-    .data_fp = data_fp
+    .data_fp = data_fp,
+    .extract_fn = extract_fn
   };
   sr_walk_dir(proj_path, file_exts, parser, node_type, sr_visit_file, &ctx);
   sr_save_file(builder, index_path);
@@ -912,7 +839,7 @@ sr_traverse_each(const char* index_path,
   }
 
   uint64_t first_rec_offset = hdr.docs_offset + (hdr.total_docs * sizeof(uint64_t));
-  fseek(idx_fp, (long)first_rec_offset, SEEK_SET);
+  fseek(idx_fp, (long)(first_rec_offset), SEEK_SET);
 
   for (uint64_t doc_id = 0; doc_id < hdr.total_docs; doc_id++) {
     sr_doc_rec_hdr_t dhdr;
