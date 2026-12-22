@@ -1,0 +1,576 @@
+// ============================================================================
+//  SourceRead 代码星图领域模型 (ModelBase DSL)
+//  模块简称: sr / srd
+//  覆盖: 项目/文件/结构体/函数节点/调用边/星团/星团成员/星座/星座星团关联/节点知识卡
+// ============================================================================
+
+// ── 1. 代码项目/仓库 ──
+@entity
+@persistence(name='tn_sr_proj')
+@name(label='代码项目', plural='sr_projects')
+sr_project<
+  @persistence(name='projid')
+  @name(label='项目标识')
+  id!!: long,
+
+  @unique
+  @persistence(name='projcd')
+  @name(label='项目编码')
+  code!: string(32),
+
+  @persistence(name='projnm')
+  @name(label='项目名称')
+  name!: string(128),
+
+  @persistence(name='rootpath')
+  @name(label='根目录路径')
+  root_path!: string(500),
+
+  @persistence(name='lang')
+  @name(label='主语言')
+  language = 'C': enum[C:C('C'), CPP:CPP('C++'), JV:JAVA('Java'), GO:GO('Go'), PY:PYTHON('Python'), TS:TS('TypeScript')],
+
+  @persistence(name='exts')
+  @name(label='扫描后缀')
+  extensions: string(64),
+
+  @persistence(name='crttm')
+  @name(label='创建时间')
+  created_time = now: datetime,
+
+  @persistence(name='updtm')
+  @name(label='更新时间')
+  updated_time: now
+>
+
+// ── 2. 源码文件 ──
+@entity
+@persistence(name='tn_sr_file')
+@name(label='源码文件', plural='sr_files')
+sr_file<
+  @persistence(name='fileid')
+  @name(label='文件标识')
+  id!!: long,
+
+  @unique(group='uk_proj_file_path')
+  @persistence(name='projid')
+  @name(label='所属项目')
+  project!: &sr_project(id),
+
+  @unique(group='uk_proj_file_path')
+  @persistence(name='filepath')
+  @name(label='相对文件路径')
+  file_path!: string(500),
+
+  @persistence(name='domain')
+  @name(label='所属模块域')
+  module_domain: string(64),
+
+  @persistence(name='fhash')
+  @name(label='内容哈希')
+  content_hash!: string(64),
+
+  @persistence(name='bytesz')
+  @name(label='字节大小')
+  byte_size: int,
+
+  @persistence(name='linecnt')
+  @name(label='总行数')
+  line_count: int,
+
+  @persistence(name='crttm')
+  @name(label='创建时间')
+  created_time = now: datetime,
+
+  @persistence(name='updtm')
+  @name(label='更新时间')
+  updated_time: now
+>
+
+// ── 3. 结构体定义（单一主键 -> tn_sr_） ──
+@entity
+@persistence(name='tn_sr_strct')
+@name(label='结构体定义', plural='sr_structs')
+sr_struct<
+  @persistence(name='strctid')
+  @name(label='结构体标识')
+  id!!: long,
+
+  @unique(group='uk_file_strct_line')
+  @persistence(name='fileid')
+  @name(label='所在文件')
+  file!: &sr_file(id),
+
+  @unique(group='uk_file_strct_line')
+  @persistence(name='strctnm')
+  @name(label='结构体名称')
+  name!: string(128),
+
+  @unique(group='uk_file_strct_line')
+  @persistence(name='srtln')
+  @name(label='起始行号')
+  start_line!: int,
+
+  @persistence(name='endln')
+  @name(label='结束行号')
+  end_line!: int,
+
+  @persistence(name='istdef')
+  @name(label='是否typedef别名')
+  is_typedef = 'N': enum[Y:YES('是'), N:NO('否')],
+
+  @persistence(name='snippet')
+  @name(label='代码片段')
+  snippet: string(4000),
+
+  @persistence(name='crttm')
+  @name(label='创建时间')
+  created_time = now: datetime,
+
+  @persistence(name='updtm')
+  @name(label='更新时间')
+  updated_time: now
+>
+
+// ── 4. 函数节点（Call Graph 顶点 / 星图单星与高层节点） ──
+@spatial(shape='point', x='pos_x', y='pos_y', srid='CARTESIAN', unit='px')
+@entity
+@persistence(name='tn_sr_func')
+@name(label='函数节点', plural='sr_funcs')
+sr_func<
+  @persistence(name='funcid')
+  @name(label='函数标识')
+  id!!: long,
+
+  @unique(group='uk_proj_symkey')
+  @persistence(name='projid')
+  @name(label='所属项目')
+  project!: &sr_project(id),
+
+  @unique(group='uk_proj_symkey')
+  @persistence(name='symkey')
+  @name(label='唯一符号键')
+  sym_key!: string(512),
+
+  @persistence(name='fileid')
+  @name(label='所在文件')
+  file!: &sr_file(id),
+
+  @persistence(name='funcnm')
+  @name(label='函数名')
+  name!: string(128),
+
+  @persistence(name='srtln')
+  @name(label='起始行号')
+  start_line!: int,
+
+  @persistence(name='endln')
+  @name(label='结束行号')
+  end_line!: int,
+
+  @persistence(name='isstatic')
+  @name(label='是否static')
+  is_static = 'N': enum[Y:YES('文件内静态'), N:NO('全局可见')],
+
+  @persistence(name='level')
+  @name(label='星层深度')
+  level = 0: int,
+
+  @persistence(name='incyc')
+  @name(label='是否位于互调环')
+  in_cycle = 'N': enum[Y:YES('互调环'), N:NO('无环')],
+
+  @persistence(name='isutil')
+  @name(label='是否公共工具星')
+  is_utility = 'N': enum[Y:YES('公共工具星'), N:NO('普通')],
+
+  @persistence(name='role')
+  @name(label='星图角色')
+  role = 'OR': enum[OR:ORPHAN_STAR('孤星'), ST:STAR('单星'), UT:UTILITY_STAR('公共工具星'), CL:CLUSTER('星团'), OB:ORBIT('互调环'), CN:CONSTELLATION('星座'), GL:GALAXY('星系入口')],
+
+  @persistence(name='clrcnt')
+  @name(label='被引用数(in)')
+  caller_count = 0: int,
+
+  @persistence(name='clrcntf')
+  @name(label='跨文件被引用数')
+  caller_file_count = 0: int,
+
+  @persistence(name='clecnt')
+  @name(label='引用项目函数数(out)')
+  callee_count = 0: int,
+
+  @persistence(name='extcnt')
+  @name(label='库/外部调用数')
+  ext_calls = 0: int,
+
+  @persistence(name='clstid')
+  @name(label='归属星团')
+  cluster: &sr_cluster(id),
+
+  @persistence(name='posx')
+  @name(label='星图X坐标')
+  pos_x = 0: number(10,2),
+
+  @persistence(name='posy')
+  @name(label='星图Y坐标')
+  pos_y = 0: number(10,2),
+
+  @persistence(name='snippet')
+  @name(label='代码片段')
+  snippet: string(8000),
+
+  @persistence(name='crttm')
+  @name(label='创建时间')
+  created_time = now: datetime,
+
+  @persistence(name='updtm')
+  @name(label='更新时间')
+  updated_time: now
+>
+
+// ── 5. 函数调用/引用边（复合业务键 + 非键属性 -> tv_） ──
+@entity
+@persistence(name='tv_srd_calledge')
+@name(label='函数调用边', plural='sr_call_edges')
+sr_call_edge<
+  @persistence(name='calledgeid')
+  @name(label='调用边标识')
+  id!!: long,
+
+  @persistence(name='projid')
+  @name(label='所属项目')
+  project!: &sr_project(id),
+
+  @unique(group='uk_call_edge')
+  @persistence(name='srcfuncid')
+  @name(label='调用方函数')
+  source!: &sr_func(id),
+
+  @unique(group='uk_call_edge')
+  @persistence(name='tgtfuncid')
+  @name(label='被调方函数')
+  target!: &sr_func(id),
+
+  @unique(group='uk_call_edge')
+  @persistence(name='edgekind')
+  @name(label='引用类型')
+  edge_kind! = 'DR': enum[DR:DIRECT('直接调用'), FP:FPTR('函数指针传参'), VT:VIRTUAL('多态分发'), FW:FRAMEWORK('框架隐式')],
+
+  @persistence(name='conf')
+  @name(label='解析置信度(%)')
+  confidence = 100: int,
+
+  @persistence(name='hitcnt')
+  @name(label='调用次数')
+  hit_count = 1: int,
+
+  @persistence(name='clrlns')
+  @name(label='调用行号列表')
+  call_lines: json,
+
+  @persistence(name='srtln')
+  @name(label='调用起始行号')
+  start_line: int,
+
+  @persistence(name='endln')
+  @name(label='调用结束行号')
+  end_line: int,
+
+  @persistence(name='snippet')
+  @name(label='调用代码片段')
+  snippet: string(1000),
+
+  @persistence(name='crttm')
+  @name(label='创建时间')
+  created_time = now: datetime,
+
+  @persistence(name='updtm')
+  @name(label='更新时间')
+  updated_time: now
+>
+
+// ── 6. 星团 / 互调环（Cluster / Orbit） ──
+@entity
+@persistence(name='tn_sr_clst')
+@name(label='星团', plural='sr_clusters')
+sr_cluster<
+  @persistence(name='clstid')
+  @name(label='星团标识')
+  id!!: long,
+
+  @unique(group='uk_proj_clstcd')
+  @persistence(name='projid')
+  @name(label='所属项目')
+  project!: &sr_project(id),
+
+  @unique(group='uk_proj_clstcd')
+  @persistence(name='clstcd')
+  @name(label='星团编码')
+  code!: string(32),
+
+  @persistence(name='ancfuncid')
+  @name(label='领头锚点函数')
+  anchor!: &sr_func(id),
+
+  @persistence(name='clsttyp')
+  @name(label='星团类型')
+  type = 'CL': enum[CL:CLUSTER('星团'), OB:ORBIT('互调环')],
+
+  @persistence(name='mbrcnt')
+  @name(label='成员函数数')
+  member_count = 0: int,
+
+  @persistence(name='entcnt')
+  @name(label='对外入口数')
+  entry_count = 0: int,
+
+  @persistence(name='utlcnt')
+  @name(label='依赖工具星数')
+  util_count = 0: int,
+
+  @persistence(name='summary')
+  @name(label='星团能力摘要')
+  summary: string(1000),
+
+  @persistence(name='srtln')
+  @name(label='锚点起始行号')
+  start_line: int,
+
+  @persistence(name='endln')
+  @name(label='锚点结束行号')
+  end_line: int,
+
+  @persistence(name='snippet')
+  @name(label='锚点代码片段')
+  snippet: string(4000),
+
+  @persistence(name='crttm')
+  @name(label='创建时间')
+  created_time = now: datetime,
+
+  @persistence(name='updtm')
+  @name(label='更新时间')
+  updated_time: now
+>
+
+// ── 7. 星团成员明细（复合业务键 + 非键属性 -> tv_） ──
+@entity
+@persistence(name='tv_srd_clstmbr')
+@name(label='星团成员', plural='sr_cluster_members')
+sr_cluster_member<
+  @persistence(name='clstmbrid')
+  @name(label='成员记录标识')
+  id!!: long,
+
+  @unique(group='uk_clst_func_role')
+  @persistence(name='clstid')
+  @name(label='所属星团')
+  cluster!: &sr_cluster(id),
+
+  @unique(group='uk_clst_func_role')
+  @persistence(name='funcid')
+  @name(label='函数节点')
+  func!: &sr_func(id),
+
+  @unique(group='uk_clst_func_role')
+  @persistence(name='mbrrole')
+  @name(label='成员角色')
+  member_role! = 'MB': enum[AN:ANCHOR('领头锚点'), EN:ENTRY('对外入口'), MB:MEMBER('内部成员'), UT:UTIL_DEP('依赖工具星')],
+
+  @persistence(name='srtln')
+  @name(label='起始行号')
+  start_line: int,
+
+  @persistence(name='endln')
+  @name(label='结束行号')
+  end_line: int,
+
+  @persistence(name='snippet')
+  @name(label='代码片段')
+  snippet: string(4000),
+
+  @persistence(name='crttm')
+  @name(label='创建时间')
+  created_time = now: datetime,
+
+  @persistence(name='updtm')
+  @name(label='更新时间')
+  updated_time: now
+>
+
+// ── 8. 星座 / 顶层星系（Constellation / Galaxy） ──
+@spatial(shape='point', x='pos_x', y='pos_y', srid='CARTESIAN', unit='px')
+@entity
+@persistence(name='tn_sr_constel')
+@name(label='星座', plural='sr_constels')
+sr_constel<
+  @persistence(name='constelid')
+  @name(label='星座标识')
+  id!!: long,
+
+  @unique(group='uk_proj_constelcd')
+  @persistence(name='projid')
+  @name(label='所属项目')
+  project!: &sr_project(id),
+
+  @unique(group='uk_proj_constelcd')
+  @persistence(name='constelcd')
+  @name(label='星座编码')
+  code!: string(32),
+
+  @persistence(name='ancfuncid')
+  @name(label='领头锚点函数')
+  anchor!: &sr_func(id),
+
+  @persistence(name='consteltyp')
+  @name(label='星座类型')
+  type = 'CN': enum[CN:CONSTELLATION('星座'), GL:GALAXY('顶层星系')],
+
+  @persistence(name='domain')
+  @name(label='所属模块域')
+  module_domain: string(64),
+
+  @persistence(name='maxlvl')
+  @name(label='最大调用层深')
+  max_level = 2: int,
+
+  @persistence(name='orchcnt')
+  @name(label='编排函数数')
+  orch_count = 0: int,
+
+  @persistence(name='subcnt')
+  @name(label='统筹星团数')
+  sub_count = 0: int,
+
+  @persistence(name='entcnt')
+  @name(label='对外入口数')
+  entry_count = 0: int,
+
+  @persistence(name='summary')
+  @name(label='星座业务能力摘要')
+  summary: string(1000),
+
+  @persistence(name='posx')
+  @name(label='星云X坐标')
+  pos_x = 0: number(10,2),
+
+  @persistence(name='posy')
+  @name(label='星云Y坐标')
+  pos_y = 0: number(10,2),
+
+  @persistence(name='srtln')
+  @name(label='锚点起始行号')
+  start_line: int,
+
+  @persistence(name='endln')
+  @name(label='锚点结束行号')
+  end_line: int,
+
+  @persistence(name='snippet')
+  @name(label='锚点代码片段')
+  snippet: string(8000),
+
+  @persistence(name='crttm')
+  @name(label='创建时间')
+  created_time = now: datetime,
+
+  @persistence(name='updtm')
+  @name(label='更新时间')
+  updated_time: now
+>
+
+// ── 9. 星座 ⟷ 下层星团 多对多关联（纯复合键，无业务属性 -> tx_） ──
+@entity
+@persistence(name='tx_srd_constelsub')
+@name(label='星座下层星团关联', plural='sr_constel_subs')
+sr_constel_sub<
+  @persistence(name='constelsubid')
+  @name(label='关联标识')
+  id!!: long,
+
+  @unique(group='uk_constel_clst')
+  @persistence(name='constelid')
+  @name(label='所属星座')
+  constel!: &sr_constel(id),
+
+  @unique(group='uk_constel_clst')
+  @persistence(name='clstid')
+  @name(label='下层星团')
+  cluster!: &sr_cluster(id),
+
+  @persistence(name='crttm')
+  @name(label='创建时间')
+  created_time = now: datetime,
+
+  @persistence(name='updtm')
+  @name(label='更新时间')
+  updated_time: now
+>
+
+// ── 10. 节点知识归纳卡（单一主键 & 单列唯一 func -> tn_sr_） ──
+@lifecycle(
+  field='dirty',
+  transitions='N -[mark_dirty:标记待重算]-> Y, Y -[resync:完成重算]-> N'
+)
+@entity
+@persistence(name='tn_sr_funcknwl')
+@name(label='节点知识卡片', plural='sr_func_knowledges')
+sr_func_knowledge<
+  @persistence(name='funcknwlid')
+  @name(label='知识卡标识')
+  id!!: long,
+
+  @unique
+  @persistence(name='funcid')
+  @name(label='对应函数')
+  func!: &sr_func(id),
+
+  @persistence(name='summary')
+  @name(label='职责一句话摘要')
+  summary!: string(500),
+
+  @persistence(name='intent')
+  @name(label='业务意图')
+  business_intent: string(256),
+
+  @persistence(name='effects')
+  @name(label='传播副作用清单')
+  side_effects: json,
+
+  @persistence(name='concepts')
+  @name(label='涉及领域概念')
+  domain_concepts: json,
+
+  @persistence(name='chash')
+  @name(label='源码哈希')
+  code_hash!: string(64),
+
+  @persistence(name='shash')
+  @name(label='语义摘要哈希')
+  semantic_hash: string(64),
+
+  @persistence(name='dirty')
+  @name(label='是否待重算')
+  dirty! = 'N': enum[Y:YES('待重算'), N:NO('已同步')],
+
+  @persistence(name='srtln')
+  @name(label='起始行号')
+  start_line: int,
+
+  @persistence(name='endln')
+  @name(label='结束行号')
+  end_line: int,
+
+  @persistence(name='snippet')
+  @name(label='代码快照片段')
+  snippet: string(8000),
+
+  @persistence(name='crttm')
+  @name(label='创建时间')
+  created_time = now: datetime,
+
+  @persistence(name='updtm')
+  @name(label='更新时间')
+  updated_time: now
+>

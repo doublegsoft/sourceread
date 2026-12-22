@@ -1,0 +1,2217 @@
+/*
+**                                                         __
+**    _________  __  _______________  ________  ____ _____/ /
+**   / ___/ __ \/ / / / ___/ ___/ _ \/ ___/ _ \/ __ `/ __  /
+**  (__  ) /_/ / /_/ / /  / /__/  __/ /  /  __/ /_/ / /_/ /
+** /____/\____/\__,_/_/   \___/\___/_/   \___/\__,_/\__,_/
+**
+** Copyright [yyyy] [name of copyright owner]
+**
+** Licensed under the Apache License, Version 2.0 (the "License");
+** you may not use this file except in compliance with the License.
+** You may obtain a copy of the License at
+**
+**     http://www.apache.org/licenses/LICENSE-2.0
+**
+** Unless required by applicable law or agreed to in writing, software
+** distributed under the License is distributed on an "AS IS" BASIS,
+** WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+** See the License for the specific language governing permissions and
+** limitations under the License.
+*/
+
+/*!
+** ============================================================================
+**  starconstel4java — Java CONSTELLATION（星座）分析与复杂度评估工具
+**
+**  编译:
+**    gcc -O2 -Wall -Wextra -std=c11 starconstel4java.c sourceread-sqlite.c \
+**        -o starconstel4java -ltree-sitter -ltree-sitter-java -largparse -lsqlite3 -lm
+** ============================================================================
+*/
+
+#define _DEFAULT_SOURCE
+
+#include <stdio.h>
+#include <dirent.h>
+#include <errno.h>
+#include <string.h>
+#include <stdlib.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <ctype.h>
+#include <math.h>
+#include <sys/stat.h>
+
+#include <argparse.h>
+#include <tree_sitter/api.h>
+
+#include "sourceread-sqlite.h"
+
+const TSLanguage* tree_sitter_java(void);
+
+#define SR_MAX_IFACE_IMPL_FANOUT 8
+
+/* ── 枚举与内存分析数据结构 ── */
+
+typedef enum sr_galaxy_kind_e {
+  SR_GAL_NONE = 0,
+  SR_GAL_API,
+  SR_GAL_EVENT,
+  SR_GAL_JOB,
+  SR_GAL_HOOK,
+  SR_GAL_PUBLIC,
+  SR_GAL_TEST
+} sr_galaxy_kind_t;
+
+typedef struct sr_local_metrics_s {
+  int  branches;
+  int  loops;
+  int  max_loop_nest;
+  int  calls_in_loop;
+  bool has_self_rec;
+} sr_local_metrics_t;
+
+typedef struct sr_complexity_s {
+  bool        computed;
+  int         max_depth;
+  int         unique_nodes;
+  int         unique_edges;
+  int         star_count;
+  int         util_count;
+  int         total_branches;
+  int         total_loops;
+  int         calls_in_loop;
+  int         max_eff_loop_depth;
+  int         cycle_edges;
+  double      raw_score;
+  double      score;
+  const char* grade;
+} sr_complexity_t;
+
+typedef struct sr_var_type_s {
+  char* var_name;
+  char* type_name;
+} sr_var_type_t;
+
+typedef struct sr_var_map_s {
+  sr_var_type_t* items;
+  int            count;
+  int            cap;
+} sr_var_map_t;
+
+typedef struct sr_class_s {
+  int          id;
+  char*        name;
+  char*        simple_name;
+  int          file_idx;
+  bool         is_controller;
+  sr_var_map_t fields;
+  char**       interfaces;
+  int          iface_count;
+  int          iface_cap;
+} sr_class_t;
+
+typedef struct sr_ana_file_s {
+  char*   path;
+  char*   package_name;
+  char*   source;
+  size_t  len;
+  TSTree* tree;
+} sr_ana_file_t;
+
+typedef struct sr_ana_func_s {
+  int                id;
+  char*              name;
+  char*              qual_name;
+  int                file_idx;
+  int                class_idx;
+  int                param_count;
+  uint32_t           start_line;
+  uint32_t           end_line;
+  uint32_t           start_byte;
+  uint32_t           end_byte;
+  bool               is_public;
+  bool               is_static;
+  bool               is_ctor;
+  bool               is_override;
+  bool               is_utility;
+  bool               in_cycle;
+  sr_galaxy_kind_t   ann_galaxy;
+  sr_galaxy_kind_t   galaxy_kind;
+  int                caller_file_count;
+  int                cluster_id;
+  int                level;
+  int                ext_calls;
+  sr_local_metrics_t metrics;
+  sr_complexity_t    complexity;
+  TSNode             def_node;
+  TSNode             body;
+
+  int*               callees;
+  int*               callee_loop_depth;
+  uint32_t*          callee_start_line;
+  uint32_t*          callee_end_line;
+  char**             callee_snippet;
+  int                callee_count;
+  int                callee_cap;
+
+  int*               callers;
+  int                caller_count;
+  int                caller_cap;
+} sr_ana_func_t;
+
+typedef struct sr_ana_cluster_s {
+  int  id;
+  int  anchor_id;
+  bool in_cycle;
+  bool merged;
+
+  int* anchors;
+  int  anchor_count;
+  int  anchor_cap;
+
+  int* members;
+  int  member_count;
+  int  member_cap;
+
+  int* entry_ids;
+  int  entry_count;
+  int  entry_cap;
+
+  int* used_utils;
+  int  util_count;
+  int  util_cap;
+} sr_ana_cluster_t;
+
+typedef struct sr_ana_constel_s {
+  int             id;
+  int             anchor_id;
+  int             max_level;
+  bool            has_galaxy;
+  bool            merged;
+  sr_complexity_t complexity;
+
+  int*            orchestrators;
+  int             orch_count;
+  int             orch_cap;
+
+  int*            sub_clusters;
+  int             sub_count;
+  int             sub_cap;
+
+  int*            entry_ids;
+  int             entry_count;
+  int             entry_cap;
+
+  int*            direct_stars;
+  int             dstar_count;
+  int             dstar_cap;
+
+  int*            used_utils;
+  int             util_count;
+  int             util_cap;
+} sr_ana_constel_t;
+
+typedef struct sr_name_entry_s {
+  char*                   name;
+  int*                    ids;
+  int                     count;
+  int                     cap;
+  struct sr_name_entry_s* next;
+} sr_name_entry_t;
+
+typedef struct sr_ctx_s {
+  sr_ana_file_t*    files;
+  int               file_count;
+  int               file_cap;
+  sr_class_t*       classes;
+  int               class_count;
+  int               class_cap;
+  sr_ana_func_t*    funcs;
+  int               func_count;
+  int               func_cap;
+  sr_ana_cluster_t* clusters;
+  int               cluster_count;
+  int               cluster_cap;
+  sr_ana_constel_t* constels;
+  int               constel_count;
+  int               constel_cap;
+  sr_name_entry_t** name_buckets;
+  size_t            bucket_count;
+  sr_name_entry_t** class_buckets;
+  size_t            class_bucket_count;
+  int               util_min_files;
+  int               util_min_callers;
+  int               jaccard_pct;
+  int               max_cluster_size;
+  int               constel_jaccard_pct;
+  int               max_constel_clusters;
+  int               scale_k;
+} sr_ctx_t;
+
+/* ── 基础工具函数 ── */
+
+static void
+sr_copy_utf8_trunc(char* dst, size_t dst_sz, const char* src, size_t src_len)
+{
+  if (!dst || dst_sz == 0) return;
+  if (!src || src_len == 0) { dst[0] = '\0'; return; }
+  size_t n = src_len;
+  if (n >= dst_sz) {
+    n = dst_sz - 1;
+    while (n > 0 && ((unsigned char)src[n] & 0xC0) == 0x80) n--;
+  }
+  memcpy(dst, src, n);
+  dst[n] = '\0';
+}
+
+static void
+sr_copy_trunc(char* dst, size_t dst_sz, const char* src)
+{
+  if (!src) { if (dst && dst_sz > 0) dst[0] = '\0'; return; }
+  sr_copy_utf8_trunc(dst, dst_sz, src, strlen(src));
+}
+
+static void
+sr_fill_func_snippet(const sr_ctx_t* ctx, const sr_ana_func_t* af,
+                     int* out_start, int* out_end, char* dst, size_t dst_sz)
+{
+  if (out_start) *out_start = (int)af->start_line;
+  if (out_end) *out_end = (int)af->end_line;
+  if (!dst || dst_sz == 0) return;
+  dst[0] = '\0';
+  const sr_ana_file_t* file = &ctx->files[af->file_idx];
+  if (!file->source || af->end_byte < af->start_byte || af->end_byte > file->len) return;
+  sr_copy_utf8_trunc(dst, dst_sz, file->source + af->start_byte,
+                     (size_t)(af->end_byte - af->start_byte));
+}
+
+static char*
+sr_strdup_safe(const char* s)
+{
+  if (!s) return NULL;
+  size_t n = strlen(s);
+  char* p = (char*)malloc(n + 1);
+  if (!p) return NULL;
+  memcpy(p, s, n + 1);
+  return p;
+}
+
+static char*
+sr_join_name(const char* a, const char* b)
+{
+  if (!a || !*a) return sr_strdup_safe(b);
+  if (!b || !*b) return sr_strdup_safe(a);
+  size_t la = strlen(a), lb = strlen(b);
+  char* out = (char*)malloc(la + 1 + lb + 1);
+  if (!out) return NULL;
+  memcpy(out, a, la);
+  out[la] = '.';
+  memcpy(out + la + 1, b, lb + 1);
+  return out;
+}
+
+static uint64_t
+sr_hash_str(const char* s)
+{
+  uint64_t h = 1469598103934665603ULL;
+  while (*s) { h ^= (unsigned char)(*s++); h *= 1099511628211ULL; }
+  return h;
+}
+
+static void
+sr_content_hash_hex32(const char* data, size_t len, char out[33])
+{
+  uint64_t h1 = 1469598103934665603ULL;
+  uint64_t h2 = 1099511628211ULL ^ 0x9e3779b97f4a7c15ULL;
+  for (size_t i = 0; data && i < len; i++) {
+    unsigned char c = (unsigned char)data[i];
+    h1 ^= c; h1 *= 1099511628211ULL;
+    h2 ^= (uint64_t)(c + (i & 0xff)); h2 *= 1099511628211ULL;
+  }
+  snprintf(out, 33, "%016llx%016llx", (unsigned long long)h1, (unsigned long long)h2);
+}
+
+static int
+sr_count_lines(const char* data, size_t len)
+{
+  if (!data || len == 0) return 0;
+  int lines = 0;
+  for (size_t i = 0; i < len; i++) if (data[i] == '\n') lines++;
+  if (data[len - 1] != '\n') lines++;
+  return lines;
+}
+
+static char*
+sr_copy_node_text(TSNode node, const char* source_code)
+{
+  if (ts_node_is_null(node) || !source_code) return NULL;
+  uint32_t start = ts_node_start_byte(node), end = ts_node_end_byte(node);
+  if (end < start) return NULL;
+  uint32_t len = end - start;
+  char* str = (char*)malloc(len + 1);
+  if (!str) return NULL;
+  memcpy(str, source_code + start, len);
+  str[len] = '\0';
+  return str;
+}
+
+static bool
+sr_in_str_list(const char* name, const char* const list[])
+{
+  if (!name) return false;
+  for (int i = 0; list[i]; i++) if (strcmp(name, list[i]) == 0) return true;
+  return false;
+}
+
+static bool
+sr_match_ext(const char* filename, const char* exts)
+{
+  if (!filename || !exts) return false;
+  size_t flen = strlen(filename);
+  const char* p = exts;
+  while (*p) {
+    while (*p == ' ' || *p == ',') p++;
+    if (!*p) break;
+    const char* start = p;
+    while (*p && *p != ',' && *p != ' ') p++;
+    size_t elen = (size_t)(p - start);
+    if (elen > 0 && flen >= elen && strncmp(filename + flen - elen, start, elen) == 0) return true;
+  }
+  return false;
+}
+
+static bool
+sr_is_ignored_dir(const char* name)
+{
+  static const char* const ignored[] = {
+    ".", "..", ".git", ".vscode", ".idea", ".gradle",
+    "target", "build", "dist", "out", "node_modules", NULL
+  };
+  return sr_in_str_list(name, ignored);
+}
+
+static char*
+sr_read_file_all(const char* path, size_t* out_len)
+{
+  FILE* fp = fopen(path, "rb");
+  if (!fp) return NULL;
+  if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return NULL; }
+  long sz = ftell(fp);
+  if (sz < 0) { fclose(fp); return NULL; }
+  rewind(fp);
+  char* buf = (char*)malloc((size_t)sz + 1);
+  if (!buf) { fclose(fp); return NULL; }
+  size_t nread = fread(buf, 1, (size_t)sz, fp);
+  fclose(fp);
+  buf[nread] = '\0';
+  if (out_len) *out_len = nread;
+  return buf;
+}
+
+static void
+sr_json_print_strn(FILE* fp, const char* s, size_t len)
+{
+  fputc('"', fp);
+  for (size_t i = 0; s && i < len; i++) {
+    unsigned char c = (unsigned char)s[i];
+    if (c == '"')       fputs("\\\"", fp);
+    else if (c == '\\') fputs("\\\\", fp);
+    else if (c == '\n') fputs("\\n", fp);
+    else if (c == '\r') fputs("\\r", fp);
+    else if (c == '\t') fputs("\\t", fp);
+    else if (c < 0x20)  fprintf(fp, "\\u%04x", c);
+    else                fputc(c, fp);
+  }
+  fputc('"', fp);
+}
+
+static void sr_json_print_str(FILE* fp, const char* s) { sr_json_print_strn(fp, s, s ? strlen(s) : 0); }
+
+static void
+sr_json_print_complexity(FILE* fp, const sr_complexity_t* cx)
+{
+  fprintf(fp, "{\"score\": %.2f, \"raw_score\": %.2f, \"grade\": \"%s\", "
+              "\"max_depth\": %d, \"unique_nodes\": %d, \"unique_edges\": %d, "
+              "\"star_count\": %d, \"util_count\": %d, \"total_branches\": %d, "
+              "\"total_loops\": %d, \"calls_in_loop\": %d, \"max_eff_loop_depth\": %d, "
+              "\"cycle_edges\": %d}",
+          cx->score, cx->raw_score, cx->grade,
+          cx->max_depth, cx->unique_nodes, cx->unique_edges,
+          cx->star_count, cx->util_count, cx->total_branches,
+          cx->total_loops, cx->calls_in_loop, cx->max_eff_loop_depth, cx->cycle_edges);
+}
+
+static void
+sr_print_func_source_text(FILE* fp, const sr_ctx_t* ctx, const sr_ana_func_t* f)
+{
+  const sr_ana_file_t* file = &ctx->files[f->file_idx];
+  if (!file->source || f->end_byte < f->start_byte || f->end_byte > file->len) {
+    fprintf(fp, "             [source unavailable]\n");
+    return;
+  }
+  size_t len = (size_t)(f->end_byte - f->start_byte);
+  const char* src = file->source + f->start_byte;
+  fprintf(fp, "             ----- source (%s:%u-%u) -----\n", file->path, f->start_line, f->end_line);
+  fwrite(src, 1, len, fp);
+  if (len == 0 || src[len - 1] != '\n') fputc('\n', fp);
+  fprintf(fp, "             ----- end source -----\n");
+}
+
+static bool
+sr_int_vec_contains(const int* arr, int count, int val)
+{
+  for (int i = 0; i < count; i++) if (arr[i] == val) return true;
+  return false;
+}
+
+static bool
+sr_int_vec_push_unique(int** arr, int* count, int* cap, int val)
+{
+  if (sr_int_vec_contains(*arr, *count, val)) return false;
+  if (*count == *cap) {
+    int ncap = *cap ? *cap * 2 : 8;
+    int* n = (int*)realloc(*arr, (size_t)ncap * sizeof(int));
+    if (!n) return false;
+    *arr = n; *cap = ncap;
+  }
+  (*arr)[(*count)++] = val;
+  return true;
+}
+
+static bool
+sr_str_vec_contains(const char** arr, int count, const char* val)
+{
+  for (int i = 0; i < count; i++) if (strcmp(arr[i], val) == 0) return true;
+  return false;
+}
+
+static void
+sr_str_vec_push_unique(const char*** arr, int* count, int* cap, const char* val)
+{
+  if (!val || sr_str_vec_contains(*arr, *count, val)) return;
+  if (*count == *cap) {
+    int ncap = *cap ? *cap * 2 : 8;
+    const char** ni = (const char**)realloc(*arr, (size_t)ncap * sizeof(const char*));
+    if (!ni) return;
+    *arr = ni; *cap = ncap;
+  }
+  (*arr)[(*count)++] = val;
+}
+
+static int sr_cmp_int_asc(const void* a, const void* b) { return (*(const int*)a) - (*(const int*)b); }
+
+static int
+sr_int_set_jaccard_pct(const int* a, int na, const int* b, int nb)
+{
+  int shared = 0;
+  for (int i = 0; i < na; i++) if (sr_int_vec_contains(b, nb, a[i])) shared++;
+  int uni = na + nb - shared;
+  return (shared == 0 || uni <= 0) ? 0 : (shared * 100) / uni;
+}
+
+/* ── 变量类型表与类接口表 ── */
+
+static void
+sr_var_map_set(sr_var_map_t* map, char* var_name, char* type_name)
+{
+  if (!var_name || !type_name) { free(var_name); free(type_name); return; }
+  for (int i = 0; i < map->count; i++) {
+    if (strcmp(map->items[i].var_name, var_name) == 0) {
+      free(map->items[i].type_name);
+      map->items[i].type_name = type_name;
+      free(var_name);
+      return;
+    }
+  }
+  if (map->count == map->cap) {
+    int ncap = map->cap ? map->cap * 2 : 8;
+    sr_var_type_t* ni = (sr_var_type_t*)realloc(map->items, (size_t)ncap * sizeof(sr_var_type_t));
+    if (!ni) { free(var_name); free(type_name); return; }
+    map->items = ni; map->cap = ncap;
+  }
+  map->items[map->count].var_name = var_name;
+  map->items[map->count].type_name = type_name;
+  map->count++;
+}
+
+static const char*
+sr_var_map_get(const sr_var_map_t* map, const char* var_name)
+{
+  if (!map || !var_name) return NULL;
+  for (int i = map->count - 1; i >= 0; i--)
+    if (strcmp(map->items[i].var_name, var_name) == 0) return map->items[i].type_name;
+  return NULL;
+}
+
+static void
+sr_var_map_free(sr_var_map_t* map)
+{
+  for (int i = 0; i < map->count; i++) { free(map->items[i].var_name); free(map->items[i].type_name); }
+  free(map->items);
+  memset(map, 0, sizeof(*map));
+}
+
+static void
+sr_class_add_interface(sr_class_t* c, char* iface_name)
+{
+  if (!iface_name) return;
+  for (int i = 0; i < c->iface_count; i++)
+    if (strcmp(c->interfaces[i], iface_name) == 0) { free(iface_name); return; }
+  if (c->iface_count == c->iface_cap) {
+    int ncap = c->iface_cap ? c->iface_cap * 2 : 4;
+    char** ni = (char**)realloc(c->interfaces, (size_t)ncap * sizeof(char*));
+    if (!ni) { free(iface_name); return; }
+    c->interfaces = ni; c->iface_cap = ncap;
+  }
+  c->interfaces[c->iface_count++] = iface_name;
+}
+
+static bool
+sr_class_implements(const sr_class_t* c, const char* iface_name)
+{
+  for (int i = 0; i < c->iface_count; i++) if (strcmp(c->interfaces[i], iface_name) == 0) return true;
+  return false;
+}
+
+static void sr_ana_cluster_free(sr_ana_cluster_t* c)
+{ free(c->anchors); free(c->members); free(c->entry_ids); free(c->used_utils); memset(c, 0, sizeof(*c)); }
+
+static void sr_ana_constel_free(sr_ana_constel_t* c)
+{ free(c->orchestrators); free(c->sub_clusters); free(c->entry_ids); free(c->direct_stars); free(c->used_utils); memset(c, 0, sizeof(*c)); }
+
+/* ── 上下文与哈希索引管理 ── */
+
+static int
+sr_ctx_init(sr_ctx_t* ctx, size_t bucket_count)
+{
+  memset(ctx, 0, sizeof(*ctx));
+  ctx->bucket_count = bucket_count;
+  ctx->class_bucket_count = 1021;
+  ctx->name_buckets = (sr_name_entry_t**)calloc(bucket_count, sizeof(sr_name_entry_t*));
+  ctx->class_buckets = (sr_name_entry_t**)calloc(ctx->class_bucket_count, sizeof(sr_name_entry_t*));
+  ctx->util_min_files = 3; ctx->util_min_callers = 6;
+  ctx->jaccard_pct = 50; ctx->max_cluster_size = 15;
+  ctx->constel_jaccard_pct = 50; ctx->max_constel_clusters = 8;
+  ctx->scale_k = 120;
+  if (!ctx->name_buckets || !ctx->class_buckets) {
+    free(ctx->name_buckets); free(ctx->class_buckets);
+    memset(ctx, 0, sizeof(*ctx));
+    return -1;
+  }
+  return 0;
+}
+
+static void
+sr_free_buckets(sr_name_entry_t** buckets, size_t bcount)
+{
+  if (!buckets) return;
+  for (size_t i = 0; i < bcount; i++) {
+    sr_name_entry_t* e = buckets[i];
+    while (e) { sr_name_entry_t* nx = e->next; free(e->name); free(e->ids); free(e); e = nx; }
+  }
+  free(buckets);
+}
+
+static void
+sr_ctx_destroy(sr_ctx_t* ctx)
+{
+  for (int i = 0; i < ctx->constel_count; i++) sr_ana_constel_free(&ctx->constels[i]);
+  free(ctx->constels);
+  for (int i = 0; i < ctx->cluster_count; i++) sr_ana_cluster_free(&ctx->clusters[i]);
+  free(ctx->clusters);
+  for (int i = 0; i < ctx->func_count; i++) {
+    free(ctx->funcs[i].name);
+    free(ctx->funcs[i].qual_name);
+    for (int j = 0; j < ctx->funcs[i].callee_count; j++) free(ctx->funcs[i].callee_snippet[j]);
+    free(ctx->funcs[i].callee_snippet);
+    free(ctx->funcs[i].callee_start_line);
+    free(ctx->funcs[i].callee_end_line);
+    free(ctx->funcs[i].callees);
+    free(ctx->funcs[i].callee_loop_depth);
+    free(ctx->funcs[i].callers);
+  }
+  free(ctx->funcs);
+  for (int i = 0; i < ctx->class_count; i++) {
+    free(ctx->classes[i].name); free(ctx->classes[i].simple_name);
+    sr_var_map_free(&ctx->classes[i].fields);
+    for (int j = 0; j < ctx->classes[i].iface_count; j++) free(ctx->classes[i].interfaces[j]);
+    free(ctx->classes[i].interfaces);
+  }
+  free(ctx->classes);
+  for (int i = 0; i < ctx->file_count; i++) {
+    if (ctx->files[i].tree) ts_tree_delete(ctx->files[i].tree);
+    free(ctx->files[i].path); free(ctx->files[i].package_name); free(ctx->files[i].source);
+  }
+  free(ctx->files);
+  sr_free_buckets(ctx->name_buckets, ctx->bucket_count);
+  sr_free_buckets(ctx->class_buckets, ctx->class_bucket_count);
+  memset(ctx, 0, sizeof(*ctx));
+}
+
+static sr_name_entry_t*
+sr_bucket_find(sr_name_entry_t** buckets, size_t bcount, const char* name)
+{
+  size_t idx = (size_t)(sr_hash_str(name) % bcount);
+  for (sr_name_entry_t* e = buckets[idx]; e; e = e->next)
+    if (strcmp(e->name, name) == 0) return e;
+  return NULL;
+}
+
+static void
+sr_bucket_add(sr_name_entry_t** buckets, size_t bcount, const char* name, int id)
+{
+  size_t idx = (size_t)(sr_hash_str(name) % bcount);
+  sr_name_entry_t* e = sr_bucket_find(buckets, bcount, name);
+  if (!e) {
+    e = (sr_name_entry_t*)calloc(1, sizeof(*e));
+    if (!e) return;
+    e->name = sr_strdup_safe(name); e->next = buckets[idx]; buckets[idx] = e;
+  }
+  sr_int_vec_push_unique(&e->ids, &e->count, &e->cap, id);
+}
+
+static int
+sr_ctx_add_file(sr_ctx_t* ctx, const char* path, char* pkg, char* source, size_t len, TSTree* tree)
+{
+  if (ctx->file_count == ctx->file_cap) {
+    int ncap = ctx->file_cap ? ctx->file_cap * 2 : 64;
+    sr_ana_file_t* nf = (sr_ana_file_t*)realloc(ctx->files, (size_t)ncap * sizeof(sr_ana_file_t));
+    if (!nf) return -1;
+    ctx->files = nf; ctx->file_cap = ncap;
+  }
+  int id = ctx->file_count++;
+  ctx->files[id].path = sr_strdup_safe(path);
+  ctx->files[id].package_name = pkg;
+  ctx->files[id].source = source;
+  ctx->files[id].len = len;
+  ctx->files[id].tree = tree;
+  return id;
+}
+
+static int
+sr_ctx_add_class(sr_ctx_t* ctx, int file_idx, const char* full_name, const char* simple_name, bool is_ctrl)
+{
+  if (ctx->class_count == ctx->class_cap) {
+    int ncap = ctx->class_cap ? ctx->class_cap * 2 : 64;
+    sr_class_t* nc = (sr_class_t*)realloc(ctx->classes, (size_t)ncap * sizeof(sr_class_t));
+    if (!nc) return -1;
+    ctx->classes = nc; ctx->class_cap = ncap;
+  }
+  int id = ctx->class_count++;
+  sr_class_t* c = &ctx->classes[id];
+  memset(c, 0, sizeof(*c));
+  c->id = id; c->file_idx = file_idx;
+  c->name = sr_strdup_safe(full_name);
+  c->simple_name = sr_strdup_safe(simple_name);
+  c->is_controller = is_ctrl;
+  sr_bucket_add(ctx->class_buckets, ctx->class_bucket_count, simple_name, id);
+  return id;
+}
+
+static int
+sr_ctx_add_func(sr_ctx_t* ctx, char* name, int file_idx, int class_idx, int param_count,
+                TSNode def_node, TSNode body, bool is_public, bool is_static,
+                bool is_ctor, bool is_override, sr_galaxy_kind_t ann_gal)
+{
+  if (ctx->func_count == ctx->func_cap) {
+    int ncap = ctx->func_cap ? ctx->func_cap * 2 : 256;
+    sr_ana_func_t* nf = (sr_ana_func_t*)realloc(ctx->funcs, (size_t)ncap * sizeof(sr_ana_func_t));
+    if (!nf) return -1;
+    ctx->funcs = nf; ctx->func_cap = ncap;
+  }
+  int id = ctx->func_count++;
+  sr_ana_func_t* f = &ctx->funcs[id];
+  memset(f, 0, sizeof(*f));
+  f->id = id; f->name = name;
+  f->qual_name = (class_idx >= 0) ? sr_join_name(ctx->classes[class_idx].name, name) : sr_strdup_safe(name);
+  f->file_idx = file_idx; f->class_idx = class_idx; f->param_count = param_count;
+  f->start_line = ts_node_start_point(def_node).row + 1;
+  f->end_line = ts_node_end_point(def_node).row + 1;
+  f->start_byte = ts_node_start_byte(def_node);
+  f->end_byte = ts_node_end_byte(def_node);
+  f->is_public = is_public; f->is_static = is_static;
+  f->is_ctor = is_ctor; f->is_override = is_override;
+  f->ann_galaxy = ann_gal; f->galaxy_kind = SR_GAL_NONE;
+  f->cluster_id = -1; f->level = -1;
+  f->def_node = def_node; f->body = body;
+  sr_bucket_add(ctx->name_buckets, ctx->bucket_count, name, id);
+  return id;
+}
+
+static sr_ana_cluster_t*
+sr_ctx_new_cluster(sr_ctx_t* ctx)
+{
+  if (ctx->cluster_count == ctx->cluster_cap) {
+    int ncap = ctx->cluster_cap ? ctx->cluster_cap * 2 : 32;
+    sr_ana_cluster_t* nc = (sr_ana_cluster_t*)realloc(ctx->clusters, (size_t)ncap * sizeof(sr_ana_cluster_t));
+    if (!nc) return NULL;
+    ctx->clusters = nc; ctx->cluster_cap = ncap;
+  }
+  int id = ctx->cluster_count++;
+  sr_ana_cluster_t* c = &ctx->clusters[id];
+  memset(c, 0, sizeof(*c)); c->id = id; c->anchor_id = -1;
+  return c;
+}
+
+static sr_ana_constel_t*
+sr_ctx_new_constel(sr_ctx_t* ctx)
+{
+  if (ctx->constel_count == ctx->constel_cap) {
+    int ncap = ctx->constel_cap ? ctx->constel_cap * 2 : 16;
+    sr_ana_constel_t* nc = (sr_ana_constel_t*)realloc(ctx->constels, (size_t)ncap * sizeof(sr_ana_constel_t));
+    if (!nc) return NULL;
+    ctx->constels = nc; ctx->constel_cap = ncap;
+  }
+  int id = ctx->constel_count++;
+  sr_ana_constel_t* c = &ctx->constels[id];
+  memset(c, 0, sizeof(*c)); c->id = id; c->anchor_id = -1;
+  return c;
+}
+
+static void
+sr_graph_add_edge(sr_ctx_t* ctx, int caller_id, int callee_id, int loop_depth,
+                  uint32_t call_sline, uint32_t call_eline, const char* call_snippet)
+{
+  if (caller_id == callee_id) { ctx->funcs[caller_id].metrics.has_self_rec = true; return; }
+  if (loop_depth > 0) ctx->funcs[caller_id].metrics.calls_in_loop++;
+
+  sr_ana_func_t* caller = &ctx->funcs[caller_id];
+  for (int i = 0; i < caller->callee_count; i++) {
+    if (caller->callees[i] == callee_id) {
+      if (loop_depth > caller->callee_loop_depth[i]) caller->callee_loop_depth[i] = loop_depth;
+      return;
+    }
+  }
+  if (caller->callee_count == caller->callee_cap) {
+    int ncap = caller->callee_cap ? caller->callee_cap * 2 : 8;
+    int* nc = (int*)realloc(caller->callees, (size_t)ncap * sizeof(int));
+    if (nc) caller->callees = nc;
+    int* nl = (int*)realloc(caller->callee_loop_depth, (size_t)ncap * sizeof(int));
+    if (nl) caller->callee_loop_depth = nl;
+    uint32_t* ns = (uint32_t*)realloc(caller->callee_start_line, (size_t)ncap * sizeof(uint32_t));
+    if (ns) caller->callee_start_line = ns;
+    uint32_t* ne = (uint32_t*)realloc(caller->callee_end_line, (size_t)ncap * sizeof(uint32_t));
+    if (ne) caller->callee_end_line = ne;
+    char** nsn = (char**)realloc(caller->callee_snippet, (size_t)ncap * sizeof(char*));
+    if (nsn) caller->callee_snippet = nsn;
+    if (!nc || !nl || !ns || !ne || !nsn) return;
+    caller->callee_cap = ncap;
+  }
+  int pos = caller->callee_count++;
+  caller->callees[pos] = callee_id;
+  caller->callee_loop_depth[pos] = loop_depth;
+  caller->callee_start_line[pos] = call_sline;
+  caller->callee_end_line[pos] = call_eline;
+  caller->callee_snippet[pos] = sr_strdup_safe(call_snippet);
+
+  sr_int_vec_push_unique(&ctx->funcs[callee_id].callers,
+                         &ctx->funcs[callee_id].caller_count,
+                         &ctx->funcs[callee_id].caller_cap, caller_id);
+}
+
+/* ── Tree-sitter Java 解析辅助 ── */
+
+static char*
+sr_java_base_type(TSNode type_node, const char* source_code)
+{
+  if (ts_node_is_null(type_node)) return NULL;
+  const char* t = ts_node_type(type_node);
+  if (strcmp(t, "type_identifier") == 0 || strcmp(t, "identifier") == 0)
+    return sr_copy_node_text(type_node, source_code);
+  if (strcmp(t, "generic_type") == 0)
+    return sr_java_base_type(ts_node_named_child(type_node, 0), source_code);
+  if (strcmp(t, "scoped_type_identifier") == 0 || strcmp(t, "scoped_identifier") == 0) {
+    TSNode name_n = ts_node_child_by_field_name(type_node, "name", 4);
+    if (!ts_node_is_null(name_n)) return sr_copy_node_text(name_n, source_code);
+  }
+  return NULL;
+}
+
+static char*
+sr_java_ann_name(TSNode ann_node, const char* source_code)
+{
+  TSNode name_n = ts_node_child_by_field_name(ann_node, "name", 4);
+  if (ts_node_is_null(name_n)) return NULL;
+  if (strcmp(ts_node_type(name_n), "scoped_identifier") == 0) {
+    TSNode sub = ts_node_child_by_field_name(name_n, "name", 4);
+    if (!ts_node_is_null(sub)) return sr_copy_node_text(sub, source_code);
+  }
+  return sr_copy_node_text(name_n, source_code);
+}
+
+static bool
+sr_java_class_is_controller(TSNode class_node, const char* source_code)
+{
+  static const char* const ctrl_anns[] = { "RestController", "Controller", "GrpcService", "DubboService", NULL };
+  uint32_t count = ts_node_child_count(class_node);
+  for (uint32_t i = 0; i < count; i++) {
+    TSNode ch = ts_node_child(class_node, i);
+    if (strcmp(ts_node_type(ch), "modifiers") != 0) continue;
+    uint32_t mc = ts_node_child_count(ch);
+    for (uint32_t j = 0; j < mc; j++) {
+      TSNode m = ts_node_child(ch, j);
+      const char* mt = ts_node_type(m);
+      if (strcmp(mt, "annotation") == 0 || strcmp(mt, "marker_annotation") == 0) {
+        char* an = sr_java_ann_name(m, source_code);
+        bool hit = sr_in_str_list(an, ctrl_anns);
+        free(an);
+        if (hit) return true;
+      }
+    }
+    break;
+  }
+  return false;
+}
+
+static void
+sr_java_inspect_method_mods(TSNode method_node, const char* source_code,
+                            bool* out_public, bool* out_static,
+                            bool* out_override, sr_galaxy_kind_t* out_gal)
+{
+  static const char* const api_anns[] = {
+    "RequestMapping", "GetMapping", "PostMapping", "PutMapping", "DeleteMapping", "PatchMapping",
+    "GET", "POST", "PUT", "DELETE", "PATCH", "QueryMapping", "MutationMapping", "GrpcService",
+    "MessageMapping", NULL
+  };
+  static const char* const evt_anns[] = {
+    "KafkaListener", "RabbitListener", "RocketMQMessageListener",
+    "JmsListener", "EventListener", "TransactionalEventListener", "OnMessage", NULL
+  };
+  static const char* const job_anns[] = { "Scheduled", "XxlJob", "Async", NULL };
+  static const char* const hook_anns[] = { "PostConstruct", "PreDestroy", "Bean", NULL };
+  static const char* const test_anns[] = {
+    "Test", "ParameterizedTest", "RepeatedTest", "BeforeEach", "AfterEach", "BeforeAll", "AfterAll", NULL
+  };
+  *out_public = false; *out_static = false; *out_override = false; *out_gal = SR_GAL_NONE;
+  uint32_t count = ts_node_child_count(method_node);
+  for (uint32_t i = 0; i < count; i++) {
+    TSNode ch = ts_node_child(method_node, i);
+    if (strcmp(ts_node_type(ch), "modifiers") != 0) continue;
+    uint32_t mc = ts_node_child_count(ch);
+    for (uint32_t j = 0; j < mc; j++) {
+      TSNode m = ts_node_child(ch, j);
+      const char* mt = ts_node_type(m);
+      if (strcmp(mt, "annotation") == 0 || strcmp(mt, "marker_annotation") == 0) {
+        char* an = sr_java_ann_name(m, source_code);
+        if (!an) continue;
+        if (strcmp(an, "Override") == 0)        *out_override = true;
+        else if (sr_in_str_list(an, test_anns)) *out_gal = SR_GAL_TEST;
+        else if (sr_in_str_list(an, api_anns))  *out_gal = SR_GAL_API;
+        else if (sr_in_str_list(an, evt_anns))  *out_gal = SR_GAL_EVENT;
+        else if (sr_in_str_list(an, job_anns))  *out_gal = SR_GAL_JOB;
+        else if (sr_in_str_list(an, hook_anns)) *out_gal = SR_GAL_HOOK;
+        free(an);
+      } else {
+        char* kw = sr_copy_node_text(m, source_code);
+        if (kw) {
+          if (strcmp(kw, "public") == 0) *out_public = true;
+          else if (strcmp(kw, "static") == 0) *out_static = true;
+          free(kw);
+        }
+      }
+    }
+    break;
+  }
+}
+
+static int
+sr_java_count_params(TSNode params_node)
+{
+  if (ts_node_is_null(params_node)) return 0;
+  int cnt = 0;
+  uint32_t n = ts_node_named_child_count(params_node);
+  for (uint32_t i = 0; i < n; i++) {
+    const char* t = ts_node_type(ts_node_named_child(params_node, i));
+    if (strcmp(t, "formal_parameter") == 0 || strcmp(t, "spread_parameter") == 0) cnt++;
+  }
+  return cnt;
+}
+
+static char*
+sr_java_extract_package(TSNode root, const char* source_code)
+{
+  uint32_t n = ts_node_named_child_count(root);
+  for (uint32_t i = 0; i < n; i++) {
+    TSNode ch = ts_node_named_child(root, i);
+    if (strcmp(ts_node_type(ch), "package_declaration") == 0) {
+      uint32_t pc = ts_node_named_child_count(ch);
+      for (uint32_t j = 0; j < pc; j++) {
+        TSNode sub = ts_node_named_child(ch, j);
+        const char* st = ts_node_type(sub);
+        if (strcmp(st, "scoped_identifier") == 0 || strcmp(st, "identifier") == 0)
+          return sr_copy_node_text(sub, source_code);
+      }
+      break;
+    }
+  }
+  return NULL;
+}
+
+static void
+sr_java_collect_var_decl(sr_var_map_t* map, TSNode decl_node, const char* source_code)
+{
+  char* base_type = sr_java_base_type(ts_node_child_by_field_name(decl_node, "type", 4), source_code);
+  if (!base_type) return;
+  uint32_t n = ts_node_named_child_count(decl_node);
+  for (uint32_t i = 0; i < n; i++) {
+    TSNode ch = ts_node_named_child(decl_node, i);
+    if (strcmp(ts_node_type(ch), "variable_declarator") == 0) {
+      char* vname = sr_copy_node_text(ts_node_child_by_field_name(ch, "name", 4), source_code);
+      if (vname) sr_var_map_set(map, vname, sr_strdup_safe(base_type));
+    }
+  }
+  free(base_type);
+}
+
+static bool
+sr_java_is_type_decl(const char* type)
+{
+  return strcmp(type, "class_declaration") == 0 || strcmp(type, "interface_declaration") == 0 ||
+         strcmp(type, "enum_declaration") == 0 || strcmp(type, "record_declaration") == 0;
+}
+
+static bool
+sr_java_is_loop_node(const char* type)
+{
+  return strcmp(type, "for_statement") == 0 || strcmp(type, "enhanced_for_statement") == 0 ||
+         strcmp(type, "while_statement") == 0 || strcmp(type, "do_statement") == 0;
+}
+
+static bool
+sr_java_is_logic_op(TSNode bin_node, const char* source_code)
+{
+  TSNode op = ts_node_child_by_field_name(bin_node, "operator", 8);
+  if (ts_node_is_null(op)) return false;
+  char* txt = sr_copy_node_text(op, source_code);
+  bool hit = (txt && (strcmp(txt, "&&") == 0 || strcmp(txt, "||") == 0));
+  free(txt);
+  return hit;
+}
+
+static void
+sr_java_collect_locals(sr_var_map_t* locals, TSNode node, const char* source_code)
+{
+  if (ts_node_is_null(node)) return;
+  const char* t = ts_node_type(node);
+  if (sr_java_is_type_decl(t)) return;
+  if (strcmp(t, "formal_parameter") == 0) {
+    char* bt = sr_java_base_type(ts_node_child_by_field_name(node, "type", 4), source_code);
+    char* vn = sr_copy_node_text(ts_node_child_by_field_name(node, "name", 4), source_code);
+    sr_var_map_set(locals, vn, bt);
+    return;
+  }
+  if (strcmp(t, "local_variable_declaration") == 0) sr_java_collect_var_decl(locals, node, source_code);
+  uint32_t n = ts_node_named_child_count(node);
+  for (uint32_t i = 0; i < n; i++) sr_java_collect_locals(locals, ts_node_named_child(node, i), source_code);
+}
+
+/* ── Pass 1: 收集类、implements 接口、字段与方法/构造器 ── */
+
+static void
+sr_collect_defs(sr_ctx_t* ctx, int file_idx, int cur_class_idx, TSNode node, const char* source_code)
+{
+  if (ts_node_is_null(node)) return;
+  const char* type = ts_node_type(node);
+  if (sr_java_is_type_decl(type)) {
+    char* simple = sr_copy_node_text(ts_node_child_by_field_name(node, "name", 4), source_code);
+    if (simple) {
+      char* full = (cur_class_idx >= 0) ? sr_join_name(ctx->classes[cur_class_idx].name, simple) : sr_strdup_safe(simple);
+      bool is_ctrl = sr_java_class_is_controller(node, source_code);
+      int cls_id = sr_ctx_add_class(ctx, file_idx, full, simple, is_ctrl);
+      free(full); free(simple);
+      if (cls_id >= 0) {
+        TSNode ifaces_n = ts_node_child_by_field_name(node, "interfaces", 10);
+        if (!ts_node_is_null(ifaces_n)) {
+          TSNode list_n = ts_node_named_child(ifaces_n, 0);
+          if (!ts_node_is_null(list_n)) {
+            uint32_t ic = ts_node_named_child_count(list_n);
+            for (uint32_t i = 0; i < ic; i++) {
+              char* iname = sr_java_base_type(ts_node_named_child(list_n, i), source_code);
+              if (iname) sr_class_add_interface(&ctx->classes[cls_id], iname);
+            }
+          }
+        }
+        TSNode body = ts_node_child_by_field_name(node, "body", 4);
+        if (!ts_node_is_null(body)) {
+          uint32_t n = ts_node_named_child_count(body);
+          for (uint32_t i = 0; i < n; i++)
+            sr_collect_defs(ctx, file_idx, cls_id, ts_node_named_child(body, i), source_code);
+        }
+      }
+      return;
+    }
+  }
+  if (strcmp(type, "field_declaration") == 0 && cur_class_idx >= 0) {
+    sr_java_collect_var_decl(&ctx->classes[cur_class_idx].fields, node, source_code);
+    return;
+  }
+  if (strcmp(type, "method_declaration") == 0 || strcmp(type, "constructor_declaration") == 0) {
+    TSNode body = ts_node_child_by_field_name(node, "body", 4);
+    TSNode name_n = ts_node_child_by_field_name(node, "name", 4);
+    TSNode params_n = ts_node_child_by_field_name(node, "parameters", 10);
+    if (!ts_node_is_null(body) && !ts_node_is_null(name_n)) {
+      char* mname = sr_copy_node_text(name_n, source_code);
+      if (mname) {
+        bool is_pub = false, is_st = false, is_ov = false;
+        sr_galaxy_kind_t agal = SR_GAL_NONE;
+        sr_java_inspect_method_mods(node, source_code, &is_pub, &is_st, &is_ov, &agal);
+        sr_ctx_add_func(ctx, mname, file_idx, cur_class_idx, sr_java_count_params(params_n),
+                        node, body, is_pub, is_st, (strcmp(type, "constructor_declaration") == 0), is_ov, agal);
+      }
+    }
+    return;
+  }
+  uint32_t count = ts_node_named_child_count(node);
+  for (uint32_t i = 0; i < count; i++)
+    sr_collect_defs(ctx, file_idx, cur_class_idx, ts_node_named_child(node, i), source_code);
+}
+
+/* ── Pass 2: 调用边 + 边级 loop_depth + 调用点 snippet + 分支/循环指标采集 ── */
+
+static int
+sr_pick_best_in_class(const sr_ctx_t* ctx, const sr_name_entry_t* e,
+                      const char* target_simple_cls, int arg_count, bool match_ctor_only)
+{
+  int best = -1, exact_cnt = 0, loose_id = -1, loose_cnt = 0;
+  for (int i = 0; i < e->count; i++) {
+    const sr_ana_func_t* cand = &ctx->funcs[e->ids[i]];
+    if (match_ctor_only && !cand->is_ctor) continue;
+    if (!match_ctor_only && cand->is_ctor) continue;
+    if (cand->class_idx < 0) continue;
+    if (strcmp(ctx->classes[cand->class_idx].simple_name, target_simple_cls) != 0) continue;
+    loose_id = cand->id; loose_cnt++;
+    if (cand->param_count == arg_count) { best = cand->id; exact_cnt++; }
+  }
+  if (exact_cnt == 1) return best;
+  if (loose_cnt == 1) return loose_id;
+  return (exact_cnt > 1) ? best : -1;
+}
+
+static int
+sr_resolve_and_add_java_call(sr_ctx_t* ctx, int caller_id, const sr_var_map_t* locals,
+                             const char* obj_expr, const char* method_name,
+                             int arg_count, int loop_depth,
+                             uint32_t call_sline, uint32_t call_eline, const char* call_snippet)
+{
+  sr_name_entry_t* e = sr_bucket_find(ctx->name_buckets, ctx->bucket_count, method_name);
+  if (!e) return 0;
+  const sr_ana_func_t* caller = &ctx->funcs[caller_id];
+  if (!obj_expr || strcmp(obj_expr, "this") == 0 || strcmp(obj_expr, "super") == 0) {
+    if (caller->class_idx >= 0) {
+      int hit = sr_pick_best_in_class(ctx, e, ctx->classes[caller->class_idx].simple_name, arg_count, false);
+      if (hit >= 0) { sr_graph_add_edge(ctx, caller_id, hit, loop_depth, call_sline, call_eline, call_snippet); return 1; }
+    }
+    return 0;
+  }
+  const char* inferred = sr_var_map_get(locals, obj_expr);
+  if (!inferred && caller->class_idx >= 0) inferred = sr_var_map_get(&ctx->classes[caller->class_idx].fields, obj_expr);
+  if (!inferred && sr_bucket_find(ctx->class_buckets, ctx->class_bucket_count, obj_expr)) inferred = obj_expr;
+  if (!inferred) return 0;
+
+  int direct = sr_pick_best_in_class(ctx, e, inferred, arg_count, false);
+  if (direct >= 0) { sr_graph_add_edge(ctx, caller_id, direct, loop_depth, call_sline, call_eline, call_snippet); return 1; }
+
+  int added = 0;
+  for (int i = 0; i < ctx->class_count && added < SR_MAX_IFACE_IMPL_FANOUT; i++) {
+    const sr_class_t* impl = &ctx->classes[i];
+    if (!sr_class_implements(impl, inferred)) continue;
+    int hit = sr_pick_best_in_class(ctx, e, impl->simple_name, arg_count, false);
+    if (hit >= 0) { sr_graph_add_edge(ctx, caller_id, hit, loop_depth, call_sline, call_eline, call_snippet); added++; }
+  }
+  return added;
+}
+
+static void
+sr_collect_calls_and_metrics(sr_ctx_t* ctx, int caller_id, const sr_var_map_t* locals,
+                             TSNode node, const char* source_code, int loop_depth)
+{
+  if (ts_node_is_null(node)) return;
+  const char* type = ts_node_type(node);
+  if (sr_java_is_type_decl(type) || strcmp(type, "method_declaration") == 0 ||
+      strcmp(type, "constructor_declaration") == 0) return;
+
+  int next_loop = loop_depth;
+  if (sr_java_is_loop_node(type)) {
+    ctx->funcs[caller_id].metrics.loops++;
+    next_loop = loop_depth + 1;
+    if (next_loop > ctx->funcs[caller_id].metrics.max_loop_nest)
+      ctx->funcs[caller_id].metrics.max_loop_nest = next_loop;
+  } else if (strcmp(type, "if_statement") == 0 || strcmp(type, "ternary_expression") == 0 ||
+             strcmp(type, "catch_clause") == 0 || strcmp(type, "switch_block_statement_group") == 0 ||
+             strcmp(type, "switch_rule") == 0) {
+    ctx->funcs[caller_id].metrics.branches++;
+  } else if (strcmp(type, "binary_expression") == 0 && sr_java_is_logic_op(node, source_code)) {
+    ctx->funcs[caller_id].metrics.branches++;
+  } else if (strcmp(type, "method_invocation") == 0) {
+    TSNode name_n = ts_node_child_by_field_name(node, "name", 4);
+    TSNode obj_n = ts_node_child_by_field_name(node, "object", 6);
+    TSNode args_n = ts_node_child_by_field_name(node, "arguments", 9);
+    if (!ts_node_is_null(name_n)) {
+      char* mname = sr_copy_node_text(name_n, source_code);
+      char* oname = NULL;
+      if (!ts_node_is_null(obj_n)) {
+        const char* ot = ts_node_type(obj_n);
+        if (strcmp(ot, "identifier") == 0 || strcmp(ot, "this") == 0 || strcmp(ot, "super") == 0)
+          oname = sr_copy_node_text(obj_n, source_code);
+        else if (strcmp(ot, "field_access") == 0) {
+          TSNode fn = ts_node_child_by_field_name(obj_n, "field", 5);
+          if (!ts_node_is_null(fn)) oname = sr_copy_node_text(fn, source_code);
+        }
+      }
+      if (mname) {
+        int argc = ts_node_is_null(args_n) ? 0 : (int)ts_node_named_child_count(args_n);
+        int hit = 0;
+        if (ts_node_is_null(obj_n) || oname) {
+          uint32_t csline = ts_node_start_point(node).row + 1;
+          uint32_t celine = ts_node_end_point(node).row + 1;
+          uint32_t sb = ts_node_start_byte(node), eb = ts_node_end_byte(node);
+          char csnip[1001];
+          sr_copy_utf8_trunc(csnip, sizeof(csnip), source_code + sb, (eb >= sb) ? (size_t)(eb - sb) : 0);
+          hit = sr_resolve_and_add_java_call(ctx, caller_id, locals, oname, mname, argc,
+                                             loop_depth, csline, celine, csnip);
+        }
+        if (hit == 0) ctx->funcs[caller_id].ext_calls++;
+      }
+      free(mname); free(oname);
+    }
+  } else if (strcmp(type, "object_creation_expression") == 0) {
+    TSNode type_n = ts_node_child_by_field_name(node, "type", 4);
+    TSNode args_n = ts_node_child_by_field_name(node, "arguments", 9);
+    char* cls_name = sr_java_base_type(type_n, source_code);
+    if (cls_name) {
+      sr_name_entry_t* e = sr_bucket_find(ctx->name_buckets, ctx->bucket_count, cls_name);
+      int argc = ts_node_is_null(args_n) ? 0 : (int)ts_node_named_child_count(args_n);
+      int target_id = e ? sr_pick_best_in_class(ctx, e, cls_name, argc, true) : -1;
+      if (target_id >= 0) {
+        uint32_t csline = ts_node_start_point(node).row + 1;
+        uint32_t celine = ts_node_end_point(node).row + 1;
+        uint32_t sb = ts_node_start_byte(node), eb = ts_node_end_byte(node);
+        char csnip[1001];
+        sr_copy_utf8_trunc(csnip, sizeof(csnip), source_code + sb, (eb >= sb) ? (size_t)(eb - sb) : 0);
+        sr_graph_add_edge(ctx, caller_id, target_id, loop_depth, csline, celine, csnip);
+      } else ctx->funcs[caller_id].ext_calls++;
+      free(cls_name);
+    }
+  }
+  uint32_t count = ts_node_named_child_count(node);
+  for (uint32_t i = 0; i < count; i++)
+    sr_collect_calls_and_metrics(ctx, caller_id, locals, ts_node_named_child(node, i), source_code, next_loop);
+}
+
+/* ── GALAXY 分类、层级计算与 UTILITY_STAR ── */
+
+static bool
+sr_is_boilerplate_method(const char* name)
+{
+  static const char* const bp[] = { "toString", "hashCode", "equals", "compareTo", "clone", NULL };
+  return sr_in_str_list(name, bp);
+}
+
+static const char*
+sr_galaxy_kind_str(sr_galaxy_kind_t k)
+{
+  switch (k) {
+    case SR_GAL_API:    return "API_GALAXY";
+    case SR_GAL_EVENT:  return "EVENT_GALAXY";
+    case SR_GAL_JOB:    return "JOB_GALAXY";
+    case SR_GAL_HOOK:   return "HOOK_GALAXY";
+    case SR_GAL_PUBLIC: return "PUBLIC_GALAXY";
+    case SR_GAL_TEST:   return "TEST_GALAXY";
+    default:            return "NONE";
+  }
+}
+
+static void
+sr_classify_all_galaxies(sr_ctx_t* ctx)
+{
+  for (int i = 0; i < ctx->func_count; i++) {
+    sr_ana_func_t* f = &ctx->funcs[i];
+    const char* path = ctx->files[f->file_idx].path;
+    const sr_class_t* cls = (f->class_idx >= 0) ? &ctx->classes[f->class_idx] : NULL;
+    if (f->ann_galaxy == SR_GAL_TEST || (path && strstr(path, "/src/test/"))) { f->galaxy_kind = SR_GAL_TEST; continue; }
+    if (f->ann_galaxy != SR_GAL_NONE) { f->galaxy_kind = f->ann_galaxy; continue; }
+    if (f->is_public && f->is_static && strcmp(f->name, "main") == 0 && f->param_count == 1) { f->galaxy_kind = SR_GAL_JOB; continue; }
+    if (cls && strcmp(f->name, "run") == 0 &&
+        (sr_class_implements(cls, "CommandLineRunner") || sr_class_implements(cls, "ApplicationRunner"))) { f->galaxy_kind = SR_GAL_JOB; continue; }
+    if (f->is_public && (strcmp(f->name, "doFilter") == 0 || strcmp(f->name, "preHandle") == 0 ||
+                         strcmp(f->name, "doGet") == 0 || strcmp(f->name, "doPost") == 0)) { f->galaxy_kind = SR_GAL_HOOK; continue; }
+    if (f->is_public && !f->is_ctor && f->caller_count == 0 && f->callee_count > 0 && !sr_is_boilerplate_method(f->name))
+      f->galaxy_kind = (cls && cls->is_controller) ? SR_GAL_API : SR_GAL_PUBLIC;
+  }
+}
+
+static int
+sr_compute_level(sr_ctx_t* ctx, int id)
+{
+  sr_ana_func_t* f = &ctx->funcs[id];
+  if (f->level >= 0) return f->level;
+  if (f->level == -3) return 1;
+  if (f->level == -2) { f->in_cycle = true; f->level = -3; return 1; }
+  if (f->callee_count == 0) { f->level = 0; return 0; }
+  f->level = -2;
+  int max_child = 0;
+  for (int i = 0; i < f->callee_count; i++) {
+    int cl = sr_compute_level(ctx, f->callees[i]);
+    if (ctx->funcs[f->callees[i]].in_cycle) f->in_cycle = true;
+    if (cl > max_child) max_child = cl;
+  }
+  f->level = max_child + 1;
+  return f->level;
+}
+
+static void
+sr_mark_utility_stars(sr_ctx_t* ctx)
+{
+  for (int i = 0; i < ctx->func_count; i++) {
+    sr_ana_func_t* f = &ctx->funcs[i];
+    if (f->callee_count != 0 || f->caller_count == 0) continue;
+    int* seen = NULL; int cnt = 0, cap = 0;
+    for (int j = 0; j < f->caller_count; j++)
+      sr_int_vec_push_unique(&seen, &cnt, &cap, ctx->funcs[f->callers[j]].file_idx);
+    f->caller_file_count = cnt;
+    free(seen);
+    if (f->caller_file_count >= ctx->util_min_files || f->caller_count >= ctx->util_min_callers)
+      f->is_utility = true;
+  }
+}
+
+/* ── 通用复杂度评估引擎 ── */
+
+typedef struct sr_cx_dfs_s {
+  const sr_ctx_t*  ctx;
+  sr_complexity_t* out;
+  bool*            visited;
+  bool*            on_path;
+  int*             best_loop;
+  int*             best_depth;
+} sr_cx_dfs_t;
+
+static void
+sr_cx_dfs(sr_cx_dfs_t* s, int u, int depth, int in_loop)
+{
+  const sr_ana_func_t* f = &s->ctx->funcs[u];
+  sr_complexity_t* o = s->out;
+  if (f->is_utility) {
+    if (!s->visited[u]) { s->visited[u] = true; o->util_count++; }
+    if (depth > o->max_depth) o->max_depth = depth;
+    return;
+  }
+  int local_total_loop = in_loop + f->metrics.max_loop_nest;
+  if (depth > o->max_depth) o->max_depth = depth;
+  if (local_total_loop > o->max_eff_loop_depth) o->max_eff_loop_depth = local_total_loop;
+  bool first_visit = !s->visited[u];
+  if (first_visit) {
+    s->visited[u] = true; o->unique_nodes++;
+    if (f->callee_count == 0) o->star_count++;
+    o->total_branches += f->metrics.branches;
+    o->total_loops += f->metrics.loops;
+    o->calls_in_loop += f->metrics.calls_in_loop;
+    if (f->metrics.has_self_rec) o->cycle_edges++;
+  } else if (in_loop <= s->best_loop[u] && depth <= s->best_depth[u]) return;
+  if (in_loop > s->best_loop[u]) s->best_loop[u] = in_loop;
+  if (depth > s->best_depth[u]) s->best_depth[u] = depth;
+  s->on_path[u] = true;
+  for (int i = 0; i < f->callee_count; i++) {
+    int v = f->callees[i];
+    if (first_visit) o->unique_edges++;
+    if (s->on_path[v]) { o->cycle_edges++; continue; }
+    sr_cx_dfs(s, v, depth + 1, in_loop + f->callee_loop_depth[i]);
+  }
+  s->on_path[u] = false;
+}
+
+static void
+sr_cx_finalize_score(const sr_ctx_t* ctx, sr_complexity_t* out)
+{
+  int mesh = out->unique_edges - out->unique_nodes + 1;
+  if (mesh < 0) mesh = 0;
+  int extra_loop = (out->max_eff_loop_depth > 1) ? (out->max_eff_loop_depth - 1) : 0;
+  double raw = 1.5 * out->unique_nodes + 0.4 * out->util_count + 3.0 * out->max_depth
+             + 2.0 * mesh + 1.0 * out->total_branches + 4.0 * out->total_loops
+             + 8.0 * (double)(extra_loop * extra_loop) + 3.0 * out->calls_in_loop
+             + 12.0 * out->cycle_edges;
+  double k = (ctx->scale_k > 0) ? (double)ctx->scale_k : 120.0;
+  out->raw_score = raw;
+  out->score = 100.0 * (1.0 - exp(-raw / k));
+  out->grade = (out->score >= 75.0) ? "CRITICAL" : (out->score >= 50.0) ? "HIGH"
+             : (out->score >= 25.0) ? "MEDIUM" : "LOW";
+  out->computed = true;
+}
+
+static void
+sr_eval_complexity_multi(const sr_ctx_t* ctx, const int* roots, int root_count, sr_complexity_t* out)
+{
+  memset(out, 0, sizeof(*out)); out->grade = "LOW";
+  if (ctx->func_count <= 0 || root_count <= 0) return;
+  sr_cx_dfs_t st = {
+    ctx, out,
+    (bool*)calloc((size_t)ctx->func_count, sizeof(bool)),
+    (bool*)calloc((size_t)ctx->func_count, sizeof(bool)),
+    (int*)malloc((size_t)ctx->func_count * sizeof(int)),
+    (int*)malloc((size_t)ctx->func_count * sizeof(int))
+  };
+  if (!st.visited || !st.on_path || !st.best_loop || !st.best_depth) {
+    free(st.visited); free(st.on_path); free(st.best_loop); free(st.best_depth);
+    return;
+  }
+  for (int i = 0; i < ctx->func_count; i++) { st.best_loop[i] = -1; st.best_depth[i] = -1; }
+  for (int i = 0; i < root_count; i++) sr_cx_dfs(&st, roots[i], 0, 0);
+  sr_cx_finalize_score(ctx, out);
+  free(st.visited); free(st.on_path); free(st.best_loop); free(st.best_depth);
+}
+
+static void sr_eval_node_complexity(const sr_ctx_t* ctx, int func_id, sr_complexity_t* out)
+{ sr_eval_complexity_multi(ctx, &func_id, 1, out); }
+
+/* ── Tarjan SCC + Cluster + Constellation ── */
+
+typedef struct sr_tarjan_s {
+  sr_ctx_t* ctx;
+  int* dfn;
+  int* low;
+  bool* on_stack;
+  int* stack;
+  int top;
+  int timer;
+} sr_tarjan_t;
+
+static void
+sr_tarjan_dfs(sr_tarjan_t* tj, int u)
+{
+  tj->dfn[u] = tj->low[u] = ++tj->timer;
+  tj->stack[tj->top++] = u;
+  tj->on_stack[u] = true;
+  const sr_ana_func_t* fu = &tj->ctx->funcs[u];
+  for (int i = 0; i < fu->callee_count; i++) {
+    int v = fu->callees[i];
+    if (tj->dfn[v] == 0) {
+      sr_tarjan_dfs(tj, v);
+      if (tj->low[v] < tj->low[u]) tj->low[u] = tj->low[v];
+    } else if (tj->on_stack[v] && tj->dfn[v] < tj->low[u]) tj->low[u] = tj->dfn[v];
+  }
+  if (tj->low[u] == tj->dfn[u]) {
+    int* comp = NULL; int cnt = 0, cap = 0, w;
+    do { w = tj->stack[--tj->top]; tj->on_stack[w] = false; sr_int_vec_push_unique(&comp, &cnt, &cap, w); } while (w != u);
+    if (cnt >= 2) {
+      sr_ana_cluster_t* c = sr_ctx_new_cluster(tj->ctx);
+      if (c) {
+        c->in_cycle = true;
+        for (int i = 0; i < cnt; i++) {
+          int mid = comp[i];
+          tj->ctx->funcs[mid].in_cycle = true;
+          sr_int_vec_push_unique(&c->anchors, &c->anchor_count, &c->anchor_cap, mid);
+          sr_int_vec_push_unique(&c->members, &c->member_count, &c->member_cap, mid);
+          const sr_ana_func_t* fm = &tj->ctx->funcs[mid];
+          for (int j = 0; j < fm->callee_count; j++) {
+            int cid = fm->callees[j];
+            const sr_ana_func_t* fc = &tj->ctx->funcs[cid];
+            if (fc->callee_count == 0) {
+              if (fc->is_utility) sr_int_vec_push_unique(&c->used_utils, &c->util_count, &c->util_cap, cid);
+              else sr_int_vec_push_unique(&c->members, &c->member_count, &c->member_cap, cid);
+            }
+          }
+        }
+      }
+    }
+    free(comp);
+  }
+}
+
+static const sr_ctx_t* g_sort_ctx = NULL;
+
+static int
+sr_cmp_member_id(const void* a, const void* b)
+{
+  const sr_ana_func_t* fa = &g_sort_ctx->funcs[*(const int*)a];
+  const sr_ana_func_t* fb = &g_sort_ctx->funcs[*(const int*)b];
+  if (fa->complexity.computed && fb->complexity.computed) {
+    if (fb->complexity.score > fa->complexity.score) return 1;
+    if (fb->complexity.score < fa->complexity.score) return -1;
+  }
+  if (fb->level != fa->level) return fb->level - fa->level;
+  if (fb->caller_count != fa->caller_count) return fb->caller_count - fa->caller_count;
+  return strcmp(fa->qual_name, fb->qual_name);
+}
+
+static int
+sr_cluster_star_jaccard_pct(const sr_ctx_t* ctx, const sr_ana_cluster_t* a, const sr_ana_cluster_t* b)
+{
+  int shared = 0, ta = 0, tb = 0;
+  for (int i = 0; i < a->member_count; i++) {
+    const sr_ana_func_t* f = &ctx->funcs[a->members[i]];
+    if (f->callee_count != 0 || f->is_utility) continue;
+    ta++;
+    if (sr_int_vec_contains(b->members, b->member_count, a->members[i])) shared++;
+  }
+  for (int i = 0; i < b->member_count; i++) {
+    const sr_ana_func_t* f = &ctx->funcs[b->members[i]];
+    if (f->callee_count == 0 && !f->is_utility) tb++;
+  }
+  int u = ta + tb - shared;
+  return (shared == 0 || u <= 0) ? 0 : (shared * 100) / u;
+}
+
+static int
+sr_cmp_cluster(const void* a, const void* b)
+{
+  const sr_ana_cluster_t* ca = (const sr_ana_cluster_t*)a;
+  const sr_ana_cluster_t* cb = (const sr_ana_cluster_t*)b;
+  if (cb->member_count != ca->member_count) return cb->member_count - ca->member_count;
+  if (ca->anchor_id >= 0 && cb->anchor_id >= 0)
+    return strcmp(g_sort_ctx->funcs[ca->anchor_id].qual_name, g_sort_ctx->funcs[cb->anchor_id].qual_name);
+  return ca->id - cb->id;
+}
+
+static void
+sr_find_clusters(sr_ctx_t* ctx)
+{
+  if (ctx->func_count == 0) return;
+  sr_tarjan_t tj = {
+    ctx,
+    (int*)calloc((size_t)ctx->func_count, sizeof(int)),
+    (int*)calloc((size_t)ctx->func_count, sizeof(int)),
+    (bool*)calloc((size_t)ctx->func_count, sizeof(bool)),
+    (int*)malloc((size_t)ctx->func_count * sizeof(int)), 0, 0
+  };
+  if (tj.dfn && tj.low && tj.on_stack && tj.stack)
+    for (int i = 0; i < ctx->func_count; i++) if (tj.dfn[i] == 0) sr_tarjan_dfs(&tj, i);
+  free(tj.dfn); free(tj.low); free(tj.on_stack); free(tj.stack);
+
+  for (int i = 0; i < ctx->func_count; i++) {
+    const sr_ana_func_t* f = &ctx->funcs[i];
+    if (f->level != 1 || f->in_cycle) continue;
+    sr_ana_cluster_t* c = sr_ctx_new_cluster(ctx);
+    if (!c) return;
+    sr_int_vec_push_unique(&c->anchors, &c->anchor_count, &c->anchor_cap, f->id);
+    sr_int_vec_push_unique(&c->members, &c->member_count, &c->member_cap, f->id);
+    for (int j = 0; j < f->callee_count; j++) {
+      int cid = f->callees[j];
+      if (ctx->funcs[cid].is_utility) sr_int_vec_push_unique(&c->used_utils, &c->util_count, &c->util_cap, cid);
+      else sr_int_vec_push_unique(&c->members, &c->member_count, &c->member_cap, cid);
+    }
+  }
+
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (int i = 0; i < ctx->cluster_count; i++) {
+      sr_ana_cluster_t* a = &ctx->clusters[i];
+      if (a->merged || a->in_cycle) continue;
+      for (int j = i + 1; j < ctx->cluster_count; j++) {
+        sr_ana_cluster_t* b = &ctx->clusters[j];
+        if (b->merged || b->in_cycle) continue;
+        if (sr_cluster_star_jaccard_pct(ctx, a, b) < ctx->jaccard_pct) continue;
+        int um = a->member_count;
+        for (int k = 0; k < b->member_count; k++)
+          if (!sr_int_vec_contains(a->members, a->member_count, b->members[k])) um++;
+        if (um > ctx->max_cluster_size) continue;
+        for (int k = 0; k < b->anchor_count; k++) sr_int_vec_push_unique(&a->anchors, &a->anchor_count, &a->anchor_cap, b->anchors[k]);
+        for (int k = 0; k < b->member_count; k++) sr_int_vec_push_unique(&a->members, &a->member_count, &a->member_cap, b->members[k]);
+        for (int k = 0; k < b->util_count; k++) sr_int_vec_push_unique(&a->used_utils, &a->util_count, &a->util_cap, b->used_utils[k]);
+        b->merged = true; changed = true;
+      }
+    }
+  }
+
+  int out = 0;
+  for (int i = 0; i < ctx->cluster_count; i++) {
+    if (ctx->clusters[i].merged) { sr_ana_cluster_free(&ctx->clusters[i]); continue; }
+    if (out != i) { ctx->clusters[out] = ctx->clusters[i]; memset(&ctx->clusters[i], 0, sizeof(ctx->clusters[i])); }
+    out++;
+  }
+  ctx->cluster_count = out;
+
+  g_sort_ctx = ctx;
+  for (int i = 0; i < ctx->cluster_count; i++) {
+    sr_ana_cluster_t* c = &ctx->clusters[i];
+    qsort(c->members, (size_t)c->member_count, sizeof(int), sr_cmp_member_id);
+    c->anchor_id = c->anchor_count > 0 ? c->anchors[0] : (c->member_count > 0 ? c->members[0] : -1);
+    for (int j = 0; j < c->member_count; j++) {
+      int mid = c->members[j];
+      const sr_ana_func_t* fm = &ctx->funcs[mid];
+      bool ent = (fm->caller_count == 0);
+      if (!ent) for (int k = 0; k < fm->caller_count; k++)
+        if (!sr_int_vec_contains(c->members, c->member_count, fm->callers[k])) { ent = true; break; }
+      if (ent) sr_int_vec_push_unique(&c->entry_ids, &c->entry_count, &c->entry_cap, mid);
+    }
+  }
+  qsort(ctx->clusters, (size_t)ctx->cluster_count, sizeof(sr_ana_cluster_t), sr_cmp_cluster);
+  for (int i = 0; i < ctx->cluster_count; i++) {
+    ctx->clusters[i].id = i;
+    for (int j = 0; j < ctx->clusters[i].member_count; j++) {
+      int mid = ctx->clusters[i].members[j];
+      if (ctx->funcs[mid].cluster_id < 0 || ctx->funcs[mid].level >= 1) ctx->funcs[mid].cluster_id = i;
+    }
+  }
+}
+
+static void
+sr_collect_subclusters_dfs(const sr_ctx_t* ctx, sr_ana_constel_t* con, int func_id, bool* visited)
+{
+  const sr_ana_func_t* f = &ctx->funcs[func_id];
+  for (int i = 0; i < f->callee_count; i++) {
+    int cid = f->callees[i];
+    const sr_ana_func_t* fc = &ctx->funcs[cid];
+    if (fc->callee_count == 0) {
+      if (fc->is_utility) sr_int_vec_push_unique(&con->used_utils, &con->util_count, &con->util_cap, cid);
+      else sr_int_vec_push_unique(&con->direct_stars, &con->dstar_count, &con->dstar_cap, cid);
+      continue;
+    }
+    if (fc->cluster_id >= 0) {
+      sr_int_vec_push_unique(&con->sub_clusters, &con->sub_count, &con->sub_cap, fc->cluster_id);
+      const sr_ana_cluster_t* cl = &ctx->clusters[fc->cluster_id];
+      for (int u = 0; u < cl->util_count; u++)
+        sr_int_vec_push_unique(&con->used_utils, &con->util_count, &con->util_cap, cl->used_utils[u]);
+      continue;
+    }
+    if (!visited[cid]) { visited[cid] = true; sr_collect_subclusters_dfs(ctx, con, cid, visited); }
+  }
+}
+
+static int
+sr_cmp_constel(const void* a, const void* b)
+{
+  const sr_ana_constel_t* ca = (const sr_ana_constel_t*)a;
+  const sr_ana_constel_t* cb = (const sr_ana_constel_t*)b;
+  if (cb->complexity.score > ca->complexity.score) return 1;
+  if (cb->complexity.score < ca->complexity.score) return -1;
+  if (cb->sub_count != ca->sub_count) return cb->sub_count - ca->sub_count;
+  if (ca->anchor_id >= 0 && cb->anchor_id >= 0)
+    return strcmp(g_sort_ctx->funcs[ca->anchor_id].qual_name, g_sort_ctx->funcs[cb->anchor_id].qual_name);
+  return ca->id - cb->id;
+}
+
+static void
+sr_find_constellations(sr_ctx_t* ctx, bool include_tests)
+{
+  if (ctx->func_count == 0) return;
+  bool* visited = (bool*)calloc((size_t)ctx->func_count, sizeof(bool));
+  if (!visited) return;
+  for (int i = 0; i < ctx->func_count; i++) {
+    const sr_ana_func_t* f = &ctx->funcs[i];
+    if (f->level < 2 || f->in_cycle) continue;
+    if (f->galaxy_kind == SR_GAL_TEST && !include_tests) continue;
+    sr_ana_constel_t* con = sr_ctx_new_constel(ctx);
+    if (!con) break;
+    sr_int_vec_push_unique(&con->orchestrators, &con->orch_count, &con->orch_cap, f->id);
+    con->max_level = f->level;
+    con->has_galaxy = (f->galaxy_kind != SR_GAL_NONE && f->galaxy_kind != SR_GAL_TEST);
+    memset(visited, 0, (size_t)ctx->func_count * sizeof(bool));
+    visited[f->id] = true;
+    sr_collect_subclusters_dfs(ctx, con, f->id, visited);
+  }
+  free(visited);
+
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (int i = 0; i < ctx->constel_count; i++) {
+      sr_ana_constel_t* a = &ctx->constels[i];
+      if (a->merged || a->sub_count == 0) continue;
+      for (int j = i + 1; j < ctx->constel_count; j++) {
+        sr_ana_constel_t* b = &ctx->constels[j];
+        if (b->merged || b->sub_count == 0) continue;
+        if (sr_int_set_jaccard_pct(a->sub_clusters, a->sub_count, b->sub_clusters, b->sub_count) < ctx->constel_jaccard_pct) continue;
+        int us = a->sub_count;
+        for (int k = 0; k < b->sub_count; k++)
+          if (!sr_int_vec_contains(a->sub_clusters, a->sub_count, b->sub_clusters[k])) us++;
+        if (us > ctx->max_constel_clusters) continue;
+        for (int k = 0; k < b->orch_count; k++) sr_int_vec_push_unique(&a->orchestrators, &a->orch_count, &a->orch_cap, b->orchestrators[k]);
+        for (int k = 0; k < b->sub_count; k++) sr_int_vec_push_unique(&a->sub_clusters, &a->sub_count, &a->sub_cap, b->sub_clusters[k]);
+        for (int k = 0; k < b->dstar_count; k++) sr_int_vec_push_unique(&a->direct_stars, &a->dstar_count, &a->dstar_cap, b->direct_stars[k]);
+        for (int k = 0; k < b->util_count; k++) sr_int_vec_push_unique(&a->used_utils, &a->util_count, &a->util_cap, b->used_utils[k]);
+        if (b->max_level > a->max_level) a->max_level = b->max_level;
+        if (b->has_galaxy) a->has_galaxy = true;
+        b->merged = true; changed = true;
+      }
+    }
+  }
+
+  int out = 0;
+  for (int i = 0; i < ctx->constel_count; i++) {
+    if (ctx->constels[i].merged) { sr_ana_constel_free(&ctx->constels[i]); continue; }
+    if (out != i) { ctx->constels[out] = ctx->constels[i]; memset(&ctx->constels[i], 0, sizeof(ctx->constels[i])); }
+    out++;
+  }
+  ctx->constel_count = out;
+
+  g_sort_ctx = ctx;
+  for (int i = 0; i < ctx->constel_count; i++) {
+    sr_ana_constel_t* c = &ctx->constels[i];
+    qsort(c->orchestrators, (size_t)c->orch_count, sizeof(int), sr_cmp_member_id);
+    qsort(c->sub_clusters, (size_t)c->sub_count, sizeof(int), sr_cmp_int_asc);
+    c->anchor_id = (c->orch_count > 0) ? c->orchestrators[0] : -1;
+    for (int j = 0; j < c->orch_count; j++) {
+      int oid = c->orchestrators[j];
+      const sr_ana_func_t* fo = &ctx->funcs[oid];
+      bool ent = (fo->caller_count == 0 || (fo->galaxy_kind != SR_GAL_NONE && fo->galaxy_kind != SR_GAL_TEST));
+      if (!ent) for (int k = 0; k < fo->caller_count; k++)
+        if (!sr_int_vec_contains(c->orchestrators, c->orch_count, fo->callers[k])) { ent = true; break; }
+      if (ent) sr_int_vec_push_unique(&c->entry_ids, &c->entry_count, &c->entry_cap, oid);
+    }
+    sr_eval_complexity_multi(ctx, c->orchestrators, c->orch_count, &c->complexity);
+  }
+  qsort(ctx->constels, (size_t)ctx->constel_count, sizeof(sr_ana_constel_t), sr_cmp_constel);
+  for (int i = 0; i < ctx->constel_count; i++) ctx->constels[i].id = i;
+}
+
+/* ── 目录扫描 ── */
+
+static void
+sr_parse_single_file(sr_ctx_t* ctx, TSParser* parser, const char* path)
+{
+  size_t len = 0;
+  char* source = sr_read_file_all(path, &len);
+  if (!source) return;
+  TSTree* tree = ts_parser_parse_string(parser, NULL, source, (uint32_t)len);
+  if (!tree) { free(source); return; }
+  TSNode root = ts_tree_root_node(tree);
+  char* pkg = sr_java_extract_package(root, source);
+  int file_idx = sr_ctx_add_file(ctx, path, pkg, source, len, tree);
+  if (file_idx >= 0) sr_collect_defs(ctx, file_idx, -1, root, source);
+}
+
+static void
+sr_scan_dir(sr_ctx_t* ctx, TSParser* parser, const char* dir_path, const char* exts)
+{
+  struct stat st;
+  if (stat(dir_path, &st) != 0) { fprintf(stderr, "Cannot stat %s: %s\n", dir_path, strerror(errno)); return; }
+  if (S_ISREG(st.st_mode)) { sr_parse_single_file(ctx, parser, dir_path); return; }
+  if (!S_ISDIR(st.st_mode)) return;
+  DIR* dir = opendir(dir_path);
+  if (!dir) { fprintf(stderr, "Cannot open dir %s: %s\n", dir_path, strerror(errno)); return; }
+  struct dirent* ent;
+  while ((ent = readdir(dir)) != NULL) {
+    if (sr_is_ignored_dir(ent->d_name)) continue;
+    size_t plen = strlen(dir_path) + strlen(ent->d_name) + 2;
+    char* full = (char*)malloc(plen);
+    if (!full) continue;
+    snprintf(full, plen, "%s/%s", dir_path, ent->d_name);
+    struct stat cst;
+    if (stat(full, &cst) == 0) {
+      if (S_ISDIR(cst.st_mode)) sr_scan_dir(ctx, parser, full, exts);
+      else if (S_ISREG(cst.st_mode) && sr_match_ext(ent->d_name, exts)) sr_parse_single_file(ctx, parser, full);
+    }
+    free(full);
+  }
+  closedir(dir);
+}
+
+/* ── 角色映射 ── */
+
+static const char*
+sr_node_role(const sr_ana_func_t* f)
+{
+  if (f->galaxy_kind != SR_GAL_NONE) return sr_galaxy_kind_str(f->galaxy_kind);
+  if (f->callee_count == 0) return (f->caller_count == 0) ? "ORPHAN_STAR" : (f->is_utility ? "UTILITY_STAR" : "STAR");
+  if (f->in_cycle) return "ORBIT";
+  return (f->level == 1) ? "CLUSTER" : "CONSTELLATION";
+}
+
+static const char*
+sr_func_role_code(const sr_ana_func_t* f)
+{
+  if (f->galaxy_kind != SR_GAL_NONE) return "GL";
+  if (f->callee_count == 0) return (f->caller_count == 0) ? "OR" : (f->is_utility ? "UT" : "ST");
+  if (f->in_cycle) return "OB";
+  return (f->level == 1) ? "CL" : "CN";
+}
+
+/* ── 数据库持久化（通过 sourceread-sqlite.h） ── */
+
+static void
+sr_derive_proj_code_name(const char* proj_path, char code_out[33], char name_out[129])
+{
+  size_t len = proj_path ? strlen(proj_path) : 0;
+  while (len > 1 && (proj_path[len - 1] == '/' || proj_path[len - 1] == '\\')) len--;
+  const char* base = proj_path ? proj_path : "JAVA_PROJ";
+  for (size_t i = len; i > 0; i--)
+    if (proj_path[i - 1] == '/' || proj_path[i - 1] == '\\') { base = proj_path + i; break; }
+  size_t blen = proj_path ? (size_t)((proj_path + len) - base) : strlen(base);
+  if (blen == 0) { base = "JAVA_PROJ"; blen = strlen(base); }
+  if (blen >= 129) blen = 128;
+  memcpy(name_out, base, blen); name_out[blen] = '\0';
+  size_t cpos = 0;
+  for (size_t i = 0; i < blen && cpos < 32; i++) {
+    unsigned char ch = (unsigned char)base[i];
+    code_out[cpos++] = (isalnum(ch) || ch == '_' || ch == '-') ? (char)ch : '_';
+  }
+  if (cpos == 0) memcpy(code_out, "JAVA_PROJ", 10);
+  else code_out[cpos] = '\0';
+}
+
+static const char*
+sr_rel_path(const char* proj_path, const char* full_path)
+{
+  if (!proj_path || !full_path) return full_path ? full_path : "";
+  size_t plen = strlen(proj_path);
+  while (plen > 0 && (proj_path[plen - 1] == '/' || proj_path[plen - 1] == '\\')) plen--;
+  if (plen > 0 && strncmp(full_path, proj_path, plen) == 0 &&
+      (full_path[plen] == '/' || full_path[plen] == '\\')) return full_path + plen + 1;
+  return full_path;
+}
+
+static int
+sr_save_cluster_member(sqlite3* db, const sr_ctx_t* ctx, const int64_t* func_ids,
+                       int64_t cluster_id, int func_idx, const char* role)
+{
+  sr_cluster_member_t mbr;
+  memset(&mbr, 0, sizeof(mbr));
+  mbr.cluster_id = cluster_id;
+  mbr.func_id = func_ids[func_idx];
+  sr_copy_trunc(mbr.member_role, sizeof(mbr.member_role), role);
+  sr_fill_func_snippet(ctx, &ctx->funcs[func_idx],
+                       &mbr.start_line, &mbr.end_line, mbr.snippet, sizeof(mbr.snippet));
+  return sr_cluster_member_create(db, &mbr);
+}
+
+static int
+sr_persist_to_db(const sr_ctx_t* ctx, const char* db_path, const char* proj_path, const char* ext)
+{
+  sqlite3* db = NULL;
+  int rc = sr_db_open(db_path, &db);
+  if (rc != SR_OK) { fprintf(stderr, "[db] Failed to open %s (rc=%d)\n", db_path, rc); return rc; }
+  rc = sr_db_init_schema(db);
+  if (rc != SR_OK) { fprintf(stderr, "[db] Failed to init schema (rc=%d)\n", rc); sr_db_close(db); return rc; }
+
+  int64_t* file_ids = (ctx->file_count > 0) ? (int64_t*)calloc((size_t)ctx->file_count, sizeof(int64_t)) : NULL;
+  int64_t* func_ids = (ctx->func_count > 0) ? (int64_t*)calloc((size_t)ctx->func_count, sizeof(int64_t)) : NULL;
+  int64_t* cluster_ids = (ctx->cluster_count > 0) ? (int64_t*)calloc((size_t)ctx->cluster_count, sizeof(int64_t)) : NULL;
+  if ((ctx->file_count > 0 && !file_ids) || (ctx->func_count > 0 && !func_ids) ||
+      (ctx->cluster_count > 0 && !cluster_ids)) {
+    fprintf(stderr, "[db] Out of memory.\n");
+    free(file_ids); free(func_ids); free(cluster_ids); sr_db_close(db); return SR_ERR_NOMEM;
+  }
+
+  bool in_tx = false;
+  if ((rc = sr_tx_begin(db)) != SR_OK) goto fail;
+  in_tx = true;
+
+  /* 1. tn_sr_proj */
+  sr_project_t proj; memset(&proj, 0, sizeof(proj));
+  sr_derive_proj_code_name(proj_path, proj.code, proj.name);
+  sr_copy_trunc(proj.root_path, sizeof(proj.root_path), proj_path);
+  sr_copy_trunc(proj.language, sizeof(proj.language), "JV");
+  sr_copy_trunc(proj.extensions, sizeof(proj.extensions), ext);
+  sr_project_t existing;
+  if (sr_project_get_by_code(db, proj.code, &existing) == SR_OK)
+    if ((rc = sr_project_delete(db, existing.id)) != SR_OK) goto fail;
+  if ((rc = sr_project_create(db, &proj)) != SR_OK) goto fail;
+
+  /* 2. tn_sr_file */
+  for (int i = 0; i < ctx->file_count; i++) {
+    const sr_ana_file_t* af = &ctx->files[i];
+    sr_file_t row; memset(&row, 0, sizeof(row));
+    row.project_id = proj.id;
+    sr_copy_trunc(row.file_path, sizeof(row.file_path), sr_rel_path(proj_path, af->path));
+    sr_copy_trunc(row.module_domain, sizeof(row.module_domain), af->package_name);
+    sr_content_hash_hex32(af->source, af->len, row.content_hash);
+    row.byte_size = (int)af->len;
+    row.line_count = sr_count_lines(af->source, af->len);
+    if ((rc = sr_file_create(db, &row)) != SR_OK) goto fail;
+    file_ids[i] = row.id;
+  }
+
+  /* 3. tn_sr_func */
+  for (int i = 0; i < ctx->func_count; i++) {
+    const sr_ana_func_t* af = &ctx->funcs[i];
+    const char* rel = sr_rel_path(proj_path, ctx->files[af->file_idx].path);
+    sr_func_t row; memset(&row, 0, sizeof(row));
+    row.project_id = proj.id; row.file_id = file_ids[af->file_idx];
+    snprintf(row.sym_key, sizeof(row.sym_key), "%s::%s(%d)@%u", rel, af->qual_name, af->param_count, af->start_line);
+    sr_copy_trunc(row.name, sizeof(row.name), af->name);
+    sr_copy_trunc(row.is_static, sizeof(row.is_static), af->is_static ? "Y" : "N");
+    row.level = (af->level >= 0) ? af->level : 0;
+    sr_copy_trunc(row.in_cycle, sizeof(row.in_cycle), af->in_cycle ? "Y" : "N");
+    sr_copy_trunc(row.is_utility, sizeof(row.is_utility), af->is_utility ? "Y" : "N");
+    sr_copy_trunc(row.role, sizeof(row.role), sr_func_role_code(af));
+    row.caller_count = af->caller_count; row.caller_file_count = af->caller_file_count;
+    row.callee_count = af->callee_count; row.ext_calls = af->ext_calls;
+    sr_fill_func_snippet(ctx, af, &row.start_line, &row.end_line, row.snippet, sizeof(row.snippet));
+    if ((rc = sr_func_create(db, &row)) != SR_OK) goto fail;
+    func_ids[i] = row.id;
+  }
+
+  /* 4. tv_srd_calledge */
+  int edge_saved = 0;
+  for (int i = 0; i < ctx->func_count; i++) {
+    const sr_ana_func_t* af = &ctx->funcs[i];
+    for (int j = 0; j < af->callee_count; j++) {
+      int tgt = af->callees[j];
+      if (tgt == i || tgt < 0 || tgt >= ctx->func_count) continue;
+      sr_call_edge_t edge; memset(&edge, 0, sizeof(edge));
+      edge.project_id = proj.id; edge.source_id = func_ids[i]; edge.target_id = func_ids[tgt];
+      sr_copy_trunc(edge.edge_kind, sizeof(edge.edge_kind), "DR");
+      edge.confidence = 100; edge.hit_count = 1;
+      edge.start_line = (int)af->callee_start_line[j];
+      edge.end_line = (int)af->callee_end_line[j];
+      if (af->callee_start_line[j] > 0) snprintf(edge.call_lines, sizeof(edge.call_lines), "[%u]", af->callee_start_line[j]);
+      sr_copy_trunc(edge.snippet, sizeof(edge.snippet), af->callee_snippet[j]);
+      if ((rc = sr_call_edge_create(db, &edge)) != SR_OK) goto fail;
+      edge_saved++;
+    }
+  }
+
+  /* 5. tn_sr_clst + tv_srd_clstmbr */
+  for (int i = 0; i < ctx->cluster_count; i++) {
+    const sr_ana_cluster_t* ac = &ctx->clusters[i];
+    int anc_idx = (ac->anchor_id >= 0) ? ac->anchor_id : ((ac->member_count > 0) ? ac->members[0] : -1);
+    if (anc_idx < 0) continue;
+    sr_cluster_t row; memset(&row, 0, sizeof(row));
+    row.project_id = proj.id;
+    snprintf(row.code, sizeof(row.code), "CL_%05d", ac->id);
+    row.anchor_id = func_ids[anc_idx];
+    sr_copy_trunc(row.type, sizeof(row.type), ac->in_cycle ? "OB" : "CL");
+    row.member_count = ac->member_count; row.entry_count = ac->entry_count; row.util_count = ac->util_count;
+    sr_copy_trunc(row.summary, sizeof(row.summary), ctx->funcs[anc_idx].qual_name);
+    sr_fill_func_snippet(ctx, &ctx->funcs[anc_idx], &row.start_line, &row.end_line, row.snippet, sizeof(row.snippet));
+    if ((rc = sr_cluster_create(db, &row)) != SR_OK) goto fail;
+    cluster_ids[i] = row.id;
+    for (int j = 0; j < ac->anchor_count; j++)
+      if ((rc = sr_save_cluster_member(db, ctx, func_ids, row.id, ac->anchors[j], "AN")) != SR_OK) goto fail;
+    for (int j = 0; j < ac->entry_count; j++)
+      if ((rc = sr_save_cluster_member(db, ctx, func_ids, row.id, ac->entry_ids[j], "EN")) != SR_OK) goto fail;
+    for (int j = 0; j < ac->member_count; j++)
+      if ((rc = sr_save_cluster_member(db, ctx, func_ids, row.id, ac->members[j], "MB")) != SR_OK) goto fail;
+    for (int j = 0; j < ac->util_count; j++)
+      if ((rc = sr_save_cluster_member(db, ctx, func_ids, row.id, ac->used_utils[j], "UT")) != SR_OK) goto fail;
+  }
+
+  /* 6. 回填 tn_sr_func.clstid */
+  {
+    sqlite3_stmt* upd = NULL;
+    if (sqlite3_prepare_v2(db, "UPDATE tn_sr_func SET clstid=? WHERE funcid=?", -1, &upd, NULL) != SQLITE_OK) { rc = SR_ERR_DB; goto fail; }
+    for (int i = 0; i < ctx->func_count; i++) {
+      int cid = ctx->funcs[i].cluster_id;
+      if (cid < 0 || cid >= ctx->cluster_count || cluster_ids[cid] <= 0) continue;
+      sqlite3_reset(upd);
+      sqlite3_bind_int64(upd, 1, cluster_ids[cid]);
+      sqlite3_bind_int64(upd, 2, func_ids[i]);
+      if (sqlite3_step(upd) != SQLITE_DONE) { sqlite3_finalize(upd); rc = SR_ERR_DB; goto fail; }
+    }
+    sqlite3_finalize(upd);
+  }
+
+  /* 7. tn_sr_constel + tx_srd_constelsub */
+  for (int i = 0; i < ctx->constel_count; i++) {
+    const sr_ana_constel_t* ac = &ctx->constels[i];
+    if (ac->anchor_id < 0 || ac->anchor_id >= ctx->func_count) continue;
+    const sr_ana_func_t* anc = &ctx->funcs[ac->anchor_id];
+    const sr_complexity_t* cx = &ac->complexity;
+    sr_constel_t row; memset(&row, 0, sizeof(row));
+    row.project_id = proj.id;
+    snprintf(row.code, sizeof(row.code), "CN_%05d", ac->id);
+    row.anchor_id = func_ids[ac->anchor_id];
+    sr_copy_trunc(row.type, sizeof(row.type), ac->has_galaxy ? "GL" : "CN");
+    sr_copy_trunc(row.module_domain, sizeof(row.module_domain), ctx->files[anc->file_idx].package_name);
+    row.max_level = (ac->max_level >= 2) ? ac->max_level : 2;
+    row.orch_count = ac->orch_count; row.sub_count = ac->sub_count; row.entry_count = ac->entry_count;
+    snprintf(row.summary, sizeof(row.summary),
+             "%s %.1f | %s | depth=%d nodes=%d edges=%d stars=%d utils=%d branches=%d loops=%d cycles=%d",
+             cx->grade ? cx->grade : "LOW", cx->score, anc->qual_name,
+             cx->max_depth, cx->unique_nodes, cx->unique_edges, cx->star_count, cx->util_count,
+             cx->total_branches, cx->total_loops, cx->cycle_edges);
+    sr_fill_func_snippet(ctx, anc, &row.start_line, &row.end_line, row.snippet, sizeof(row.snippet));
+    if ((rc = sr_constel_create(db, &row)) != SR_OK) goto fail;
+    for (int j = 0; j < ac->sub_count; j++) {
+      int cid = ac->sub_clusters[j];
+      if (cid < 0 || cid >= ctx->cluster_count || cluster_ids[cid] <= 0) continue;
+      sr_constel_sub_t sub; memset(&sub, 0, sizeof(sub));
+      sub.constel_id = row.id; sub.cluster_id = cluster_ids[cid];
+      if ((rc = sr_constel_sub_create(db, &sub)) != SR_OK) goto fail;
+    }
+  }
+
+  if ((rc = sr_tx_commit(db)) != SR_OK) goto fail;
+  in_tx = false;
+  fprintf(stderr, "[db] persisted to %s (project=%s, files=%d, funcs=%d, edges=%d, clusters=%d, constels=%d)\n",
+          db_path, proj.code, ctx->file_count, ctx->func_count, edge_saved, ctx->cluster_count, ctx->constel_count);
+  free(file_ids); free(func_ids); free(cluster_ids); sr_db_close(db);
+  return SR_OK;
+
+fail:
+  if (in_tx) sr_tx_rollback(db);
+  fprintf(stderr, "[db] persist failed on %s (rc=%d: %s)\n", db_path, rc, sqlite3_errmsg(db));
+  free(file_ids); free(func_ids); free(cluster_ids); sr_db_close(db);
+  return rc;
+}
+
+/* ── 统计与输出 ── */
+
+typedef struct sr_stats_s {
+  int stars, utility_stars, orphan_stars, orbits, constellations, galaxies, test_galaxies, orphan_clusters;
+} sr_stats_t;
+
+static int
+sr_count_orphan_clusters(const sr_ctx_t* ctx)
+{
+  int orphan = 0;
+  for (int i = 0; i < ctx->cluster_count; i++) {
+    bool owned = false;
+    for (int j = 0; j < ctx->constel_count; j++)
+      if (sr_int_vec_contains(ctx->constels[j].sub_clusters, ctx->constels[j].sub_count, i)) { owned = true; break; }
+    if (!owned) orphan++;
+  }
+  return orphan;
+}
+
+static void
+sr_output_json_int_arr(FILE* fp, const int* arr, int count)
+{
+  fputc('[', fp);
+  for (int i = 0; i < count; i++) { if (i > 0) fputs(", ", fp); fprintf(fp, "%d", arr[i]); }
+  fputc(']', fp);
+}
+
+typedef struct sr_func_group_s { const char* class_name; const char** methods; int count, cap; } sr_func_group_t;
+
+static void
+sr_print_grouped_funcs_text(FILE* fp, const sr_ctx_t* ctx, const char* label, const int* func_ids, int count)
+{
+  if (count <= 0) return;
+  sr_func_group_t* groups = NULL; int gcount = 0, gcap = 0;
+  for (int i = 0; i < count; i++) {
+    const sr_ana_func_t* f = &ctx->funcs[func_ids[i]];
+    const char* cname = (f->class_idx >= 0) ? ctx->classes[f->class_idx].name : "(global)";
+    int gi = -1;
+    for (int k = 0; k < gcount; k++) if (strcmp(groups[k].class_name, cname) == 0) { gi = k; break; }
+    if (gi < 0) {
+      if (gcount == gcap) {
+        int ncap = gcap ? gcap * 2 : 8;
+        sr_func_group_t* ng = (sr_func_group_t*)realloc(groups, (size_t)ncap * sizeof(sr_func_group_t));
+        if (!ng) break;
+        groups = ng; gcap = ncap;
+      }
+      gi = gcount++;
+      groups[gi].class_name = cname; groups[gi].methods = NULL; groups[gi].count = 0; groups[gi].cap = 0;
+    }
+    sr_str_vec_push_unique(&groups[gi].methods, &groups[gi].count, &groups[gi].cap, f->name);
+  }
+  for (int k = 0; k < gcount; k++) {
+    fprintf(fp, "  %-9s: %s (", label, groups[k].class_name);
+    for (int m = 0; m < groups[k].count; m++) { if (m > 0) fputs(", ", fp); fputs(groups[k].methods[m], fp); }
+    fputs(")\n", fp);
+    free(groups[k].methods);
+  }
+  free(groups);
+}
+
+static void
+sr_output_constels_text(FILE* fp, const sr_ctx_t* ctx, const sr_stats_t* st, bool show_code)
+{
+  fprintf(fp, "# files=%d, classes=%d, total_methods=%d, stars=%d, utility_stars=%d, orphan_stars=%d, "
+              "clusters=%d(orphan=%d), constel_groups=%d, orbits=%d, constellations=%d, galaxies=%d, test_galaxies=%d\n",
+          ctx->file_count, ctx->class_count, ctx->func_count, st->stars, st->utility_stars, st->orphan_stars,
+          ctx->cluster_count, st->orphan_clusters, ctx->constel_count, st->orbits, st->constellations,
+          st->galaxies, st->test_galaxies);
+  for (int i = 0; i < ctx->constel_count; i++) {
+    const sr_ana_constel_t* c = &ctx->constels[i];
+    const sr_complexity_t* cx = &c->complexity;
+    const char* aname = (c->anchor_id >= 0) ? ctx->funcs[c->anchor_id].qual_name : "(none)";
+    fprintf(fp, "\n=== CONSTELLATION #%d | %s | %s %.1f | %s ===\n",
+            c->id, c->has_galaxy ? "GALAXY" : "CONSTELLATION", cx->grade ? cx->grade : "LOW", cx->score, aname);
+    fprintf(fp, "  STATS    : max_L=%d  orch=%d  sub=%d  entries=%d\n",
+            c->max_level, c->orch_count, c->sub_count, c->entry_count);
+    fprintf(fp, "  COMPLEX  : depth=%d  nodes=%d  edges=%-2d  stars=%d  utils=%d\n",
+            cx->max_depth, cx->unique_nodes, cx->unique_edges, cx->star_count, cx->util_count);
+    fprintf(fp, "  FLOW     : branches=%d  loops=%d  eff_loop=%d  calls_in_loop=%d  cycles=%d\n",
+            cx->total_branches, cx->total_loops, cx->max_eff_loop_depth, cx->calls_in_loop, cx->cycle_edges);
+    for (int j = 0; j < c->orch_count; j++) {
+      const sr_ana_func_t* fo = &ctx->funcs[c->orchestrators[j]];
+      bool is_e = sr_int_vec_contains(c->entry_ids, c->entry_count, fo->id);
+      fprintf(fp, "  ORCH     : %s L%d %-13s %s %.1f  in=%d out=%d  %s%s\n",
+              is_e ? "[E]" : "   ", fo->level, sr_node_role(fo),
+              fo->complexity.grade ? fo->complexity.grade : "LOW", fo->complexity.score,
+              fo->caller_count, fo->callee_count, fo->is_static ? "static " : "", fo->qual_name);
+      fprintf(fp, "             @ %s:%u-%u\n", ctx->files[fo->file_idx].path, fo->start_line, fo->end_line);
+      if (show_code) sr_print_func_source_text(fp, ctx, fo);
+    }
+    for (int j = 0; j < c->sub_count; j++) {
+      const sr_ana_cluster_t* cl = &ctx->clusters[c->sub_clusters[j]];
+      const char* cn = (cl->anchor_id >= 0) ? ctx->funcs[cl->anchor_id].qual_name : "(none)";
+      fprintf(fp, "  CLUSTER  : #%-4d %-7s size=%d  %s\n", cl->id, cl->in_cycle ? "ORBIT" : "CLUSTER", cl->member_count, cn);
+    }
+    if (c->dstar_count > 0) sr_print_grouped_funcs_text(fp, ctx, "DIRECT", c->direct_stars, c->dstar_count);
+    if (c->util_count > 0) sr_print_grouped_funcs_text(fp, ctx, "UTIL", c->used_utils, c->util_count);
+  }
+}
+
+static void
+sr_output_constels_json(FILE* fp, const sr_ctx_t* ctx, const sr_stats_t* st, bool show_code)
+{
+  fprintf(fp, "{\n  \"stats\": {\"files\": %d, \"classes\": %d, \"total_methods\": %d, "
+              "\"stars\": %d, \"utility_stars\": %d, \"orphan_stars\": %d, "
+              "\"clusters\": %d, \"orphan_clusters\": %d, \"constel_groups\": %d, "
+              "\"orbits\": %d, \"constellations\": %d, \"galaxies\": %d, \"test_galaxies\": %d},\n",
+          ctx->file_count, ctx->class_count, ctx->func_count, st->stars, st->utility_stars, st->orphan_stars,
+          ctx->cluster_count, st->orphan_clusters, ctx->constel_count, st->orbits, st->constellations,
+          st->galaxies, st->test_galaxies);
+  fprintf(fp, "  \"constellations\": [\n");
+  for (int i = 0; i < ctx->constel_count; i++) {
+    const sr_ana_constel_t* c = &ctx->constels[i];
+    fprintf(fp, "    {\"id\": %d, \"type\": \"%s\", \"max_level\": %d, \"anchor_name\": ",
+            c->id, c->has_galaxy ? "GALAXY" : "CONSTELLATION", c->max_level);
+    sr_json_print_str(fp, (c->anchor_id >= 0) ? ctx->funcs[c->anchor_id].qual_name : "");
+    fprintf(fp, ", \"complexity\": "); sr_json_print_complexity(fp, &c->complexity);
+    fprintf(fp, ", \"orchestrators\": [");
+    for (int j = 0; j < c->orch_count; j++) {
+      const sr_ana_func_t* fo = &ctx->funcs[c->orchestrators[j]];
+      const sr_ana_file_t* file = &ctx->files[fo->file_idx];
+      if (j > 0) fputs(", ", fp);
+      fprintf(fp, "{\"id\": %d, \"level\": %d, \"role\": \"%s\", \"is_entry\": %s, \"name\": ",
+              fo->id, fo->level, sr_node_role(fo),
+              sr_int_vec_contains(c->entry_ids, c->entry_count, fo->id) ? "true" : "false");
+      sr_json_print_str(fp, fo->qual_name);
+      fprintf(fp, ", \"file\": "); sr_json_print_str(fp, file->path);
+      fprintf(fp, ", \"start_line\": %u, \"end_line\": %u, \"complexity\": ", fo->start_line, fo->end_line);
+      sr_json_print_complexity(fp, &fo->complexity);
+      if (show_code) {
+        fprintf(fp, ", \"code\": ");
+        if (file->source && fo->end_byte >= fo->start_byte && fo->end_byte <= file->len)
+          sr_json_print_strn(fp, file->source + fo->start_byte, (size_t)(fo->end_byte - fo->start_byte));
+        else fputs("\"\"", fp);
+      }
+      fputc('}', fp);
+    }
+    fprintf(fp, "], \"sub_clusters\": [");
+    for (int j = 0; j < c->sub_count; j++) {
+      const sr_ana_cluster_t* cl = &ctx->clusters[c->sub_clusters[j]];
+      if (j > 0) fputs(", ", fp);
+      fprintf(fp, "{\"id\": %d, \"type\": \"%s\", \"size\": %d, \"anchor\": ",
+              cl->id, cl->in_cycle ? "ORBIT" : "CLUSTER", cl->member_count);
+      sr_json_print_str(fp, (cl->anchor_id >= 0) ? ctx->funcs[cl->anchor_id].qual_name : "");
+      fputc('}', fp);
+    }
+    fprintf(fp, "], \"direct_stars\": "); sr_output_json_int_arr(fp, c->direct_stars, c->dstar_count);
+    fprintf(fp, ", \"used_utils\": "); sr_output_json_int_arr(fp, c->used_utils, c->util_count);
+    fprintf(fp, "}%s\n", (i + 1 < ctx->constel_count) ? "," : "");
+  }
+  fprintf(fp, "  ]\n}\n");
+}
+
+/* ── 主入口 ── */
+
+static const char* const usages[] = { "starconstel4java [options]", NULL };
+
+int main(int argc, char* argv[])
+{
+  char *proj = NULL, *ext = NULL, *format = NULL, *out_file = NULL, *db_path = NULL;
+  int include_tests = 0, show_code = 0;
+  int util_files = 3, util_callers = 6, jaccard_pct = 50, max_size = 15;
+  int constel_jaccard_pct = 50, max_constel = 8, scale_k = 120;
+
+  struct argparse_option options[] = {
+    OPT_HELP(),
+    OPT_STRING('p',  "project",         &proj,                "input Java project path or file", NULL, 0, 0),
+    OPT_STRING('x',  "extension",       &ext,                 "file extensions (default: .java)", NULL, 0, 0),
+    OPT_STRING('d',  "database",        &db_path,             "SQLite database path to persist results", NULL, 0, 0),
+    OPT_BOOLEAN('t', "include-tests",   &include_tests,       "include TEST_GALAXY methods in analysis", NULL, 0, 0),
+    OPT_BOOLEAN('C', "code",            &show_code,           "include orchestrator method source code", NULL, 0, 0),
+    OPT_INTEGER('K', "scale-k",         &scale_k,             "complexity normalization scale K (default: 120)", NULL, 0, 0),
+    OPT_INTEGER('u', "util-files",      &util_files,          "min distinct caller files for UTILITY_STAR (default: 3)", NULL, 0, 0),
+    OPT_INTEGER('c', "util-callers",    &util_callers,        "min total callers for UTILITY_STAR (default: 6)", NULL, 0, 0),
+    OPT_INTEGER('j', "jaccard",         &jaccard_pct,         "min shared-star Jaccard %% to merge clusters (default: 50)", NULL, 0, 0),
+    OPT_INTEGER('s', "max-size",        &max_size,            "max merged cluster size (default: 15)", NULL, 0, 0),
+    OPT_INTEGER('k', "constel-jaccard", &constel_jaccard_pct, "min sub-cluster Jaccard %% to merge constellations (default: 50)", NULL, 0, 0),
+    OPT_INTEGER('M', "max-constel",     &max_constel,         "max sub-clusters per merged constellation (default: 8)", NULL, 0, 0),
+    OPT_STRING('f',  "format",          &format,              "output format: text | json (default: text)", NULL, 0, 0),
+    OPT_STRING('o',  "output",          &out_file,            "output file path (default: stdout)", NULL, 0, 0),
+    OPT_END(),
+  };
+
+  struct argparse argparse;
+  argparse_init(&argparse, options, usages, 0);
+  argparse_describe(&argparse, "\nAnalyze Java CONSTELLATIONs with end-to-end complexity scoring (sorted DESC).", NULL);
+  argc = argparse_parse(&argparse, argc, (const char**)argv);
+  if (!proj) { argparse_usage(&argparse); return 1; }
+  if (!ext) ext = ".java";
+  if (!format) format = "text";
+
+  TSParser* parser = ts_parser_new();
+  if (!parser || !ts_parser_set_language(parser, tree_sitter_java())) {
+    fprintf(stderr, "Error loading Java grammar.\n");
+    if (parser) ts_parser_delete(parser);
+    return 1;
+  }
+
+  sr_ctx_t ctx;
+  if (sr_ctx_init(&ctx, 2039) != 0) {
+    fprintf(stderr, "Out of memory.\n");
+    ts_parser_delete(parser);
+    return 1;
+  }
+  ctx.util_min_files = (util_files > 0) ? util_files : 3;
+  ctx.util_min_callers = (util_callers > 0) ? util_callers : 6;
+  ctx.jaccard_pct = (jaccard_pct >= 0 && jaccard_pct <= 100) ? jaccard_pct : 50;
+  ctx.max_cluster_size = (max_size >= 2) ? max_size : 15;
+  ctx.constel_jaccard_pct = (constel_jaccard_pct >= 0 && constel_jaccard_pct <= 100) ? constel_jaccard_pct : 50;
+  ctx.max_constel_clusters = (max_constel >= 2) ? max_constel : 8;
+  ctx.scale_k = (scale_k > 0) ? scale_k : 120;
+
+  sr_scan_dir(&ctx, parser, proj, ext);
+
+  for (int i = 0; i < ctx.func_count; i++) {
+    const sr_ana_func_t* f = &ctx.funcs[i];
+    const char* src = ctx.files[f->file_idx].source;
+    sr_var_map_t locals; memset(&locals, 0, sizeof(locals));
+    sr_java_collect_locals(&locals, f->def_node, src);
+    sr_collect_calls_and_metrics(&ctx, i, &locals, f->body, src, 0);
+    sr_var_map_free(&locals);
+  }
+
+  sr_classify_all_galaxies(&ctx);
+  for (int i = 0; i < ctx.func_count; i++) sr_compute_level(&ctx, i);
+  sr_mark_utility_stars(&ctx);
+
+  for (int i = 0; i < ctx.func_count; i++) {
+    sr_ana_func_t* f = &ctx.funcs[i];
+    if (f->level >= 2 && !f->in_cycle && (f->galaxy_kind != SR_GAL_TEST || include_tests))
+      sr_eval_node_complexity(&ctx, i, &f->complexity);
+  }
+
+  sr_find_clusters(&ctx);
+  sr_find_constellations(&ctx, include_tests != 0);
+
+  sr_stats_t st; memset(&st, 0, sizeof(st));
+  st.orphan_clusters = sr_count_orphan_clusters(&ctx);
+  for (int i = 0; i < ctx.func_count; i++) {
+    const sr_ana_func_t* f = &ctx.funcs[i];
+    if (f->galaxy_kind == SR_GAL_TEST) { st.test_galaxies++; continue; }
+    if (f->galaxy_kind != SR_GAL_NONE) st.galaxies++;
+    if (f->callee_count == 0) {
+      if (f->caller_count == 0) st.orphan_stars++;
+      else if (f->is_utility) st.utility_stars++;
+      else st.stars++;
+    } else {
+      if (f->in_cycle) st.orbits++;
+      else if (f->level >= 2) st.constellations++;
+    }
+  }
+
+  int exit_code = 0;
+  if (db_path && db_path[0] != '\0')
+    if (sr_persist_to_db(&ctx, db_path, proj, ext) != SR_OK) exit_code = 1;
+
+  FILE* fp = stdout;
+  if (out_file) {
+    fp = fopen(out_file, "wb");
+    if (!fp) {
+      fprintf(stderr, "Cannot open output file %s: %s\n", out_file, strerror(errno));
+      sr_ctx_destroy(&ctx); ts_parser_delete(parser);
+      return 1;
+    }
+  }
+  if (strcmp(format, "json") == 0) sr_output_constels_json(fp, &ctx, &st, show_code != 0);
+  else sr_output_constels_text(fp, &ctx, &st, show_code != 0);
+
+  if (ctx.constel_count == 0)
+    fprintf(stderr, "[warn] 0 constellations found (files=%d, total_methods=%d, clusters=%d).\n",
+            ctx.file_count, ctx.func_count, ctx.cluster_count);
+
+  if (out_file) fclose(fp);
+  sr_ctx_destroy(&ctx);
+  ts_parser_delete(parser);
+  return exit_code;
+}

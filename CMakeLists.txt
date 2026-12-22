@@ -38,6 +38,16 @@ set(ARGPARSE_LIBRARIES                argparse)
 
 ################################################################################
 ##                                                                            ##
+##                                   sqlite3                                  ##
+##                                                                            ##
+################################################################################
+set(SQLITE_ROOT                       "${CMAKE_CURRENT_SOURCE_DIR}/../sourceread-3rd/sqlite-3.55.0")
+set(SQLITE_INCLUDE_DIR                "${SQLITE_ROOT}/src")
+set(SQLITE_LIBRARY_DIR                "${SQLITE_ROOT}/${BUILD}")
+set(SQLITE_LIBRARIES                  "${SQLITE_LIBRARY_DIR}/libsqlite3.a")
+
+################################################################################
+##                                                                            ##
 ##                                  tree-sitter                               ##
 ##                                                                            ##
 ################################################################################
@@ -102,6 +112,7 @@ add_library(sourceread STATIC
   src/sourceread-graph.c
   src/sourceread-storage.c
   src/sourceread-treesitter.c
+  src/sourceread-sqlite.c
 )
 
 ################################################################################
@@ -126,15 +137,6 @@ target_link_libraries(sourceread4sql PRIVATE
   ${ARGPARSE_LIBRARIES}
   ${TREE_SITTER_LIBRARIES}
   ${TREE_SITTER_SQL_LIBRARIES}
-)
-
-add_executable(sourceread4c tool/sourceread4c.c)
-
-target_link_libraries(sourceread4c PRIVATE
-  sourceread
-  ${ARGPARSE_LIBRARIES}
-  ${TREE_SITTER_LIBRARIES}
-  ${TREE_SITTER_C_LIBRARIES}
 )
 
 add_executable(sourceread-search tool/sourceread-search.c)
@@ -273,3 +275,41 @@ target_link_libraries(print-services PRIVATE
   ${TREE_SITTER_JAVA_LIBRARIES}
 )
 
+################################################################################
+##                                                                            ##
+##                                sourceread4c                                ##
+##                                                                            ##
+################################################################################
+add_executable(sourceread4c tool/sourceread4c.c)
+
+target_link_libraries(sourceread4c PRIVATE
+  sourceread
+  ${ARGPARSE_LIBRARIES}
+  ${TREE_SITTER_LIBRARIES}
+  ${TREE_SITTER_C_LIBRARIES}
+)
+
+add_executable(sourceread4c-atlas tool/sourceread4c-atlas.c)
+
+target_link_libraries(sourceread4c-atlas PRIVATE
+  sourceread
+  ${ARGPARSE_LIBRARIES}
+  ${SQLITE_LIBRARIES}
+  ${TREE_SITTER_LIBRARIES}
+  ${TREE_SITTER_C_LIBRARIES}
+  ${SQLITE_LIBRARIES}
+)
+################################################################################
+##                                                                            ##
+##                                sourceread4java                             ##
+##                                                                            ##
+################################################################################
+add_executable(sourceread4java-atlas tool/sourceread4java-atlas.c)
+
+target_link_libraries(sourceread4java-atlas PRIVATE
+  sourceread
+  ${ARGPARSE_LIBRARIES}
+  ${TREE_SITTER_LIBRARIES}
+  ${TREE_SITTER_JAVA_LIBRARIES}
+  ${SQLITE_LIBRARIES}
+)
