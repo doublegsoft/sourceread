@@ -1400,19 +1400,19 @@ sr_classify_all_galaxies(sr_ctx_t* ctx, bool include_tests)
   }
 }
 
+/* 仅计算调用层级，不修改/向上传染 in_cycle（in_cycle 统一由 Tarjan SCC 精确标记） */
 static int
 sr_compute_level(sr_ctx_t* ctx, int id)
 {
   sr_ana_func_t* f = &ctx->funcs[id];
   if (f->level >= 0) return f->level;
   if (f->level == -3) return 1;
-  if (f->level == -2) { f->in_cycle = true; f->level = -3; return 1; }
+  if (f->level == -2) { f->level = -3; return 1; }
   if (f->callee_count == 0) { f->level = 0; return 0; }
   f->level = -2;
   int max_child = 0;
   for (int i = 0; i < f->callee_count; i++) {
     int cl = sr_compute_level(ctx, f->callees[i]);
-    if (ctx->funcs[f->callees[i]].in_cycle) f->in_cycle = true;
     if (cl > max_child) max_child = cl;
   }
   f->level = max_child + 1;
@@ -2406,13 +2406,15 @@ int main(int argc, char* argv[])
   for (int i = 0; i < ctx.func_count; i++) sr_compute_level(&ctx, i);
   sr_mark_utility_stars(&ctx);
 
+  /* 先运行 Tarjan SCC，只将真正的强连通环内节点标记为 in_cycle=true */
+  sr_find_clusters(&ctx);
+
   for (int i = 0; i < ctx.func_count; i++) {
     sr_ana_func_t* f = &ctx.funcs[i];
     if (f->level >= 2 && !f->in_cycle && (f->galaxy_kind != SR_GAL_TEST || include_tests))
       sr_eval_node_complexity(&ctx, i, &f->complexity);
   }
 
-  sr_find_clusters(&ctx);
   sr_find_constellations(&ctx, include_tests != 0);
 
   sr_stats_t st; memset(&st, 0, sizeof(st));
